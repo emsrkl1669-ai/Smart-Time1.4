@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { User, Department, Role, WorkLocation } from '../types';
+import { User, Department, Role, WorkLocation, UserDocument } from '../types';
 import { triggerBrowserDownload } from '../utils/export';
 import { getThaiDateTime } from '../utils/thaiTime';
 import {
@@ -32,6 +32,12 @@ import {
   UploadCloud,
   Download,
   FileSpreadsheet,
+  KeyRound,
+  Ban,
+  CheckCircle2,
+  FileText,
+  Calendar,
+  ShieldCheck,
 } from 'lucide-react';
 import { api, getPublicAppUrl, copyTextToClipboard, normalizeIdentifier, normalizePassword } from '../services/api';
 
@@ -133,6 +139,8 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
     phoneNumber: '',
     employeeCode: '',
     status: 'active' as 'active' | 'inactive',
+    startDate: '',
+    membershipExpiryDate: '',
   });
 
   // Department Modals
@@ -154,7 +162,12 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
   const [resetError, setResetError] = useState<string | null>(null);
   const [csvError, setCsvError] = useState<string | null>(null);
   const [deleteConfirmUser, setDeleteConfirmUser] = useState<User | null>(null);
+  const [removePasswordUser, setRemovePasswordUser] = useState<User | null>(null);
   const [deleteConfirmDept, setDeleteConfirmDept] = useState<Department | null>(null);
+  const [docModalUser, setDocModalUser] = useState<User | null>(null);
+  const [previewDoc, setPreviewDoc] = useState<UserDocument | null>(null);
+  const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
+  const [showRoleMatrix, setShowRoleMatrix] = useState(false);
 
   // User passwords and credentials distribution (Central Database)
   const [passwordsMap, setPasswordsMap] = useState<Record<string, string>>({});
@@ -173,7 +186,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
   const handleExportUsersCsv = () => {
     const headers = ['ลำดับ', 'รหัสพนักงาน', 'ชื่อ-นามสกุล', 'สิทธิ์/บทบาท', 'กลุ่ม/แผนก', 'ตำแหน่ง', 'เบอร์โทรศัพท์', 'Username', 'รหัสผ่าน', 'จุดปฏิบัติงาน'];
     const rows = users.map((u, i) => {
-      const pw = passwordsMap[u.id] || (u.username === 'admin' ? 'admin123' : '123456');
+      const pw = passwordsMap[u.id] || 'เข้ารหัสด้วย bcrypt (รีเซ็ตได้)';
       const roleThai = u.role === 'admin' ? 'ผู้ดูแลระบบ' : u.role === 'volunteer' ? 'อาสาสมัคร' : 'พนักงาน';
       return [
         i + 1,
@@ -388,7 +401,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
   }, [users]);
 
   const handleCopyCredentials = async (user: User) => {
-    const pw = passwordsMap[user.id] || (user.username === 'admin' ? 'admin123' : '123456');
+    const pw = passwordsMap[user.id] || 'เข้ารหัสด้วย bcrypt (กดรีเซ็ตเพื่อตั้งใหม่)';
     const cleanUsername = normalizeIdentifier(user.username) || user.username;
     const personalUrl = `${getPublicAppUrl()}?u=${encodeURIComponent(cleanUsername)}`;
     const text = `🔐 ข้อมูลเข้าใช้งานระบบ Smart Time Attendance (ความลับเฉพาะบุคคล)\n` +
@@ -463,6 +476,8 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
       phoneNumber: '',
       employeeCode: `EMP-${Math.floor(100 + Math.random() * 900)}`,
       status: 'active',
+      startDate: getThaiDateTime().dateStr,
+      membershipExpiryDate: '',
     });
     setErrorMsg(null);
     setIsAddUserOpen(true);
@@ -482,8 +497,70 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
       phoneNumber: user.phoneNumber || '',
       employeeCode: user.employeeCode || '',
       status: user.status || 'active',
+      startDate: user.startDate || '',
+      membershipExpiryDate: user.membershipExpiryDate || '',
     });
     setErrorMsg(null);
+  };
+
+  const confirmRemovePassword = async () => {
+    if (!removePasswordUser) return;
+    setIsLoading(true);
+    setActionError(null);
+    try {
+      const updated = await api.removeUserPassword(removePasswordUser.id);
+      setPasswordsMap((prev) => {
+        const next = { ...prev };
+        delete next[removePasswordUser.id];
+        return next;
+      });
+      setCopiedToast(`ลบรหัสผ่านของ "${updated.fullName}" เรียบร้อยแล้ว (ผู้ใช้จะไม่สามารถเข้าสู่ระบบจนกว่าจะตั้งรหัสผ่านใหม่)`);
+      setRemovePasswordUser(null);
+      setTimeout(() => setCopiedToast(null), 4500);
+      onRefresh();
+    } catch (err: any) {
+      setActionError(err?.message || 'ไม่สามารถลบรหัสผ่านได้');
+      setRemovePasswordUser(null);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleToggleUserStatus = async (user: User) => {
+    if (user.username === 'admin') return;
+    const nextStatus = user.status === 'active' ? 'inactive' : 'active';
+    setIsLoading(true);
+    setActionError(null);
+    try {
+      await api.updateUser(user.id, { status: nextStatus });
+      setCopiedToast(
+        nextStatus === 'inactive'
+          ? `ระงับสิทธิ์การเข้าใช้งานของ "${user.fullName}" แล้ว`
+          : `เปิดสิทธิ์การเข้าใช้งานของ "${user.fullName}" แล้ว`
+      );
+      setTimeout(() => setCopiedToast(null), 3500);
+      onRefresh();
+    } catch (err: any) {
+      setActionError(err?.message || 'เปลี่ยนสถานะไม่สำเร็จ');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleDeleteUserDoc = async (userId: string, docId: string) => {
+    setDeletingDocId(docId);
+    setActionError(null);
+    try {
+      const updatedUser = await api.deleteUserDocument(userId, docId);
+      setDocModalUser(updatedUser);
+      setCopiedToast('ลบเอกสารแนบของบุคลากรเรียบร้อยแล้ว');
+      setTimeout(() => setCopiedToast(null), 3500);
+      onRefresh();
+    } catch (err: any) {
+      setActionError(err?.message || 'ลบเอกสารไม่สำเร็จ');
+    } finally {
+      setDeletingDocId(null);
+    }
   };
 
   // Save User (Create or Update)
@@ -789,7 +866,15 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                 </p>
               </div>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowRoleMatrix((prev) => !prev)}
+                className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold rounded-xl border border-slate-200 shadow-2xs flex items-center justify-center gap-1.5 transition cursor-pointer"
+              >
+                <ShieldCheck className="w-3.5 h-3.5 text-indigo-600" />
+                <span>{showRoleMatrix ? 'ซ่อนตารางสิทธิ์' : 'สิทธิ์ตามบทบาท'}</span>
+              </button>
               {onShareUser && (
                 <button
                   type="button"
@@ -820,6 +905,42 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Role Permissions Summary Matrix */}
+          {showRoleMatrix && (
+            <div className="mx-4 mb-3 p-4 rounded-2xl bg-slate-50 border border-slate-200 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+              <div className="p-3 bg-white rounded-xl border border-amber-200 space-y-1.5">
+                <div className="font-bold text-amber-800 flex items-center gap-1.5">
+                  <Shield className="w-4 h-4" /> ผู้ดูแลระบบ (Admin)
+                </div>
+                <ul className="text-[11px] text-slate-600 space-y-1 list-disc list-inside">
+                  <li>ดูข้อมูลลงเวลา รูปถ่าย GPS IP และแผนที่ทุกคนแบบ Real-Time</li>
+                  <li>เพิ่ม แก้ไข ลบ รีเซ็ต/ลบรหัสผ่าน ระงับผู้ใช้ และกำหนดสิทธิ์</li>
+                  <li>สำรอง/กู้คืนฐานข้อมูล 365 วัน ตรวจสอบ Audit Log และส่งออกรายงาน QR</li>
+                </ul>
+              </div>
+              <div className="p-3 bg-white rounded-xl border border-indigo-200 space-y-1.5">
+                <div className="font-bold text-indigo-800 flex items-center gap-1.5">
+                  <Briefcase className="w-4 h-4" /> พนักงาน (Employee)
+                </div>
+                <ul className="text-[11px] text-slate-600 space-y-1 list-disc list-inside">
+                  <li>ลงเวลาเข้า-ออกงานพร้อมกล้องสดและพิกัด GPS เท่านั้น</li>
+                  <li>ดูประวัติการลงเวลาเฉพาะของตนเอง (แยกสิทธิ์เด็ดขาด)</li>
+                  <li>แก้ไขข้อมูลส่วนตัวและอัปโหลดเอกสารประจำตัวเข้า Cloud</li>
+                </ul>
+              </div>
+              <div className="p-3 bg-white rounded-xl border border-emerald-200 space-y-1.5">
+                <div className="font-bold text-emerald-800 flex items-center gap-1.5">
+                  <HeartHandshake className="w-4 h-4" /> อาสาสมัคร (Volunteer)
+                </div>
+                <ul className="text-[11px] text-slate-600 space-y-1 list-disc list-inside">
+                  <li>ลงเวลาและบันทึกภารกิจอาสาสมัครพร้อมรูปถ่ายและพิกัด GPS</li>
+                  <li>ดูประวัติการลงเวลาและภารกิจเฉพาะของตนเอง</li>
+                  <li>แก้ไขข้อมูลส่วนตัวและอัปโหลดเอกสาร/บัตรอาสาสมัคร</li>
+                </ul>
+              </div>
+            </div>
+          )}
 
           {copiedToast && (
             <div className="mx-4 mb-3 p-3 bg-emerald-600 text-white text-xs rounded-xl shadow-md flex items-center justify-between gap-2 animate-in fade-in">
@@ -885,9 +1006,26 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                         {/* Name & Username */}
                         <td className="py-3 px-4">
                           <div className="font-semibold text-slate-900">{user.fullName}</div>
-                          <div className="text-[11px] text-slate-500 font-mono flex items-center gap-1.5 mt-0.5">
+                          <div className="text-[11px] text-slate-500 font-mono flex flex-wrap items-center gap-1.5 mt-0.5">
                             <span className="text-slate-600">{user.employeeCode}</span>
+                            {user.documents && user.documents.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setDocModalUser(user)}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200 text-[10px] font-sans font-semibold hover:bg-sky-100 cursor-pointer"
+                                title="ดูเอกสารที่อัปโหลด"
+                              >
+                                <FileText className="w-2.5 h-2.5" />
+                                {user.documents.length} เอกสาร
+                              </button>
+                            )}
                           </div>
+                          {(user.startDate || user.membershipExpiryDate) && (
+                            <div className="text-[10px] text-slate-400 mt-1 space-y-0.5">
+                              {user.startDate && <div>เริ่มงาน: {user.startDate}</div>}
+                              {user.membershipExpiryDate && <div>หมดอายุ: {user.membershipExpiryDate}</div>}
+                            </div>
+                          )}
                         </td>
 
                         {/* Credentials Column for Multi-device login */}
@@ -896,24 +1034,31 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                             <div className="flex items-center gap-1 font-mono text-xs font-semibold text-slate-800">
                               <span className="text-indigo-600 font-bold"><span className="select-none">@</span>{user.username}</span>
                             </div>
-                            <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
-                              <span className="text-slate-400 font-mono text-[10px]">PASS:</span>
-                              <span className="font-mono bg-slate-100 px-1.5 py-0.5 rounded text-slate-700 text-[10px]">
-                                {showPasswordMap[user.id]
-                                  ? (passwordsMap[user.id] || (user.username === 'admin' ? 'admin123' : '123456'))
-                                  : '••••••••'}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setShowPasswordMap((prev) => ({ ...prev, [user.id]: !prev[user.id] }))
-                                }
-                                className="text-slate-400 hover:text-slate-600 p-0.5 cursor-pointer"
-                                title={showPasswordMap[user.id] ? 'ซ่อนรหัสผ่าน' : 'ดูรหัสผ่าน'}
-                              >
-                                {showPasswordMap[user.id] ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
-                              </button>
-                            </div>
+                            {user.passwordDisabled ? (
+                              <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-orange-50 text-orange-700 border border-orange-200 text-[10px] font-semibold">
+                                <KeyRound className="w-3 h-3" />
+                                ถูกลบรหัสผ่านแล้ว (Login ไม่ได้)
+                              </div>
+                            ) : (
+                              <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
+                                <span className="text-slate-400 font-mono text-[10px]">PASS:</span>
+                                <span className="font-mono bg-slate-100 px-1.5 py-0.5 rounded text-slate-700 text-[10px]">
+                                  {showPasswordMap[user.id]
+                                    ? (passwordsMap[user.id] || 'เข้ารหัส bcrypt (กดรูปกุญแจเพื่อตั้งใหม่)')
+                                    : '••••••••'}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setShowPasswordMap((prev) => ({ ...prev, [user.id]: !prev[user.id] }))
+                                  }
+                                  className="text-slate-400 hover:text-slate-600 p-0.5 cursor-pointer"
+                                  title={showPasswordMap[user.id] ? 'ซ่อนรหัสผ่าน' : 'ดูรหัสผ่าน'}
+                                >
+                                  {showPasswordMap[user.id] ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                                </button>
+                              </div>
+                            )}
                             <div className="flex items-center gap-1 mt-1">
                               <button
                                 type="button"
@@ -1011,7 +1156,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                             className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
                               user.status === 'active'
                                 ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                : 'bg-slate-100 text-slate-500 border border-slate-200'
+                                : 'bg-rose-50 text-rose-700 border border-rose-200'
                             }`}
                           >
                             {user.status === 'active' ? 'ใช้งานปกติ' : 'ระงับการใช้งาน'}
@@ -1020,7 +1165,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
 
                         {/* Actions */}
                         <td className="py-3 px-4 text-center">
-                          <div className="flex items-center justify-center gap-1">
+                          <div className="flex items-center justify-center gap-1 flex-wrap">
                             {onShareUser && (
                               <button
                                 type="button"
@@ -1036,11 +1181,37 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                               onClick={() => {
                                 setResetModalUser(user);
                                 setResetPasswordInput('');
+                                setResetError(null);
                               }}
                               className="p-1.5 text-slate-400 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition cursor-pointer"
                               title="เปลี่ยน / รีเซ็ตรหัสผ่าน"
                             >
                               <Key className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActionError(null);
+                                setRemovePasswordUser(user);
+                              }}
+                              disabled={user.role === 'admin' || user.username === 'admin' || Boolean(user.passwordDisabled)}
+                              className="p-1.5 text-slate-400 hover:text-orange-600 hover:bg-orange-50 rounded-lg transition disabled:opacity-30 disabled:hover:bg-transparent cursor-pointer"
+                              title={user.passwordDisabled ? 'ลบรหัสผ่านแล้ว' : 'ลบรหัสผ่าน (บังคับไม่ให้เข้าสู่ระบบ)'}
+                            >
+                              <KeyRound className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleUserStatus(user)}
+                              disabled={user.username === 'admin' || isLoading}
+                              className={`p-1.5 rounded-lg transition disabled:opacity-30 disabled:hover:bg-transparent cursor-pointer ${
+                                user.status === 'active'
+                                  ? 'text-slate-400 hover:text-rose-600 hover:bg-rose-50'
+                                  : 'text-emerald-600 hover:bg-emerald-50'
+                              }`}
+                              title={user.status === 'active' ? 'ระงับบัญชีผู้ใช้' : 'เปิดใช้งานบัญชี'}
+                            >
+                              {user.status === 'active' ? <Ban className="w-4 h-4" /> : <CheckCircle2 className="w-4 h-4" />}
                             </button>
                             <button
                               type="button"
@@ -1336,6 +1507,35 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                     value={userFormData.employeeCode}
                     onChange={(e) => setUserFormData({ ...userFormData, employeeCode: e.target.value })}
                     className="w-full text-xs sm:text-sm p-2.5 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:outline-none font-mono"
+                  />
+                </div>
+              </div>
+
+              {/* Start Date & Membership Expiry Date */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1 flex items-center gap-1">
+                    <Calendar className="w-3.5 h-3.5 text-indigo-500" />
+                    วันที่เริ่มงาน / สมัครสมาชิก
+                  </label>
+                  <input
+                    type="date"
+                    value={userFormData.startDate}
+                    onChange={(e) => setUserFormData({ ...userFormData, startDate: e.target.value })}
+                    className="w-full text-xs sm:text-sm p-2.5 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1 flex items-center gap-1">
+                    <Calendar className="w-3.5 h-3.5 text-amber-500" />
+                    วันหมดอายุสมาชิก / บัตร
+                  </label>
+                  <input
+                    type="date"
+                    value={userFormData.membershipExpiryDate}
+                    onChange={(e) => setUserFormData({ ...userFormData, membershipExpiryDate: e.target.value })}
+                    className="w-full text-xs sm:text-sm p-2.5 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                   />
                 </div>
               </div>
@@ -1757,6 +1957,149 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
               >
                 {isLoading ? 'กำลังลบ...' : 'ยืนยันการลบ'}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CONFIRM REMOVE PASSWORD MODAL */}
+      {removePasswordUser && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-sm w-full p-5 shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 bg-orange-100 text-orange-600 rounded-xl shrink-0">
+                <KeyRound className="w-5 h-5" />
+              </div>
+              <div>
+                <h4 className="font-bold text-slate-800 text-sm">ยืนยันการลบรหัสผ่านผู้ใช้</h4>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  คุณต้องการลบรหัสผ่านของ <b>"{removePasswordUser.fullName}"</b> ใช่หรือไม่?
+                  <br />
+                  เมื่อลบแล้ว ผู้ใช้นี้จะไม่สามารถเข้าสู่ระบบได้ทันที จนกว่า Admin จะตั้งรหัสผ่านใหม่ให้
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setRemovePasswordUser(null)}
+                disabled={isLoading}
+                className="px-4 py-2 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="button"
+                onClick={confirmRemovePassword}
+                disabled={isLoading}
+                className="px-4 py-2 text-xs font-bold text-white bg-orange-600 hover:bg-orange-700 rounded-xl cursor-pointer disabled:opacity-50"
+              >
+                {isLoading ? 'กำลังดำเนินการ...' : 'ยืนยันลบรหัสผ่าน'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* USER DOCUMENTS MODAL */}
+      {docModalUser && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setDocModalUser(null)}
+        >
+          <div
+            className="bg-white rounded-3xl max-w-lg w-full overflow-hidden shadow-2xl border border-slate-200 flex flex-col max-h-[85dvh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-4 border-b border-slate-100 flex items-center justify-between bg-slate-50">
+              <div>
+                <h4 className="font-bold text-slate-900 text-sm">เอกสารแนบของ {docModalUser.fullName}</h4>
+                <p className="text-[11px] text-slate-500">ทั้งหมด {(docModalUser.documents || []).length} ไฟล์ในฐานข้อมูลกลาง</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDocModalUser(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-4 space-y-2.5 overflow-y-auto flex-1">
+              {(docModalUser.documents || []).length === 0 ? (
+                <div className="py-8 text-center text-xs text-slate-400">ยังไม่มีเอกสารแนบ</div>
+              ) : (
+                (docModalUser.documents || []).map((doc) => (
+                  <div
+                    key={doc.id}
+                    className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-800 truncate">{doc.name}</div>
+                      <div className="text-[10px] text-slate-500">
+                        หมวด: {doc.category || 'other'} • {Math.max(1, Math.round(doc.sizeBytes / 1024))} KB
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewDoc(doc)}
+                        className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded-lg cursor-pointer"
+                        title="ดูตัวอย่าง"
+                      >
+                        <Eye className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => triggerBrowserDownload(doc.dataUrl, doc.name)}
+                        className="p-1.5 text-emerald-600 hover:bg-emerald-50 rounded-lg cursor-pointer"
+                        title="ดาวน์โหลด"
+                      >
+                        <Download className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deletingDocId === doc.id}
+                        onClick={() => handleDeleteUserDoc(docModalUser.id, doc.id)}
+                        className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer disabled:opacity-50"
+                        title="ลบเอกสาร"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* PREVIEW DOCUMENT MODAL */}
+      {previewDoc && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/80 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setPreviewDoc(null)}
+        >
+          <div
+            className="bg-white rounded-3xl max-w-3xl w-full overflow-hidden shadow-2xl flex flex-col max-h-[90dvh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-4 border-b border-slate-100 flex items-center justify-between bg-slate-50">
+              <div className="text-sm font-bold text-slate-900 truncate">{previewDoc.name}</div>
+              <button
+                type="button"
+                onClick={() => setPreviewDoc(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-4 bg-slate-950 flex items-center justify-center overflow-auto flex-1">
+              {previewDoc.mimeType.startsWith('image/') ? (
+                <img src={previewDoc.dataUrl} alt={previewDoc.name} className="max-h-[70dvh] rounded-xl object-contain" />
+              ) : (
+                <iframe title={previewDoc.name} src={previewDoc.dataUrl} className="w-full h-[65dvh] rounded-xl bg-white" />
+              )}
             </div>
           </div>
         </div>

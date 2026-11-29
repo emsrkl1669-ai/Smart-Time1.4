@@ -2,6 +2,16 @@ export type Role = 'admin' | 'employee' | 'volunteer';
 
 export type AttendanceType = 'check_in' | 'check_out';
 
+export interface UserDocument {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  dataUrl: string;
+  uploadedAt: string;
+  category?: 'id_card' | 'certificate' | 'license' | 'contract' | 'other';
+}
+
 export interface WorkLocation {
   id: string;
   name: string;           // ชื่อตำแหน่ง/จุดปฏิบัติงาน เช่น "ศูนย์สั่งการกู้ชีพ-กู้ภัย 1669 (สำนักงานใหญ่)"
@@ -21,6 +31,8 @@ export interface User {
   id: string;
   username: string;
   password?: string;
+  passwordHash?: string;
+  passwordDisabled?: boolean;
   fullName: string;
   role: Role;
   departmentId: string;
@@ -32,6 +44,12 @@ export interface User {
   employeeCode: string;
   avatarUrl?: string;
   status: 'active' | 'inactive';
+  startDate?: string;              // YYYY-MM-DD วันเริ่มงาน
+  membershipExpiryDate?: string;   // YYYY-MM-DD วันหมดอายุสมาชิก/บัตรอาสา
+  documents?: UserDocument[];      // เอกสารแนบของผู้ใช้งาน
+  lastLoginAt?: string;
+  lastLoginIp?: string;
+  lastLoginDevice?: string;
   createdAt: string;
   updatedAt?: string;
 }
@@ -51,6 +69,7 @@ export interface Department {
 
 export interface AttendanceRecord {
   id: string;
+  clientRecordId?: string;
   userId: string;
   userName: string;
   userRole: Role;
@@ -60,11 +79,12 @@ export interface AttendanceRecord {
   timestamp: string; // ISO String
   date: string;      // YYYY-MM-DD (Asia/Bangkok)
   time: string;      // HH:mm:ss (Asia/Bangkok)
-  photo: string;     // Base64 selfie image
+  photo: string;     // Base64 selfie image (saved permanently)
   latitude: number;
   longitude: number;
   accuracy?: number;
   locationName: string;
+  address?: string;
   workLocationId?: string;
   workLocationName?: string;
   isWithinGeofence?: boolean;
@@ -76,6 +96,9 @@ export interface AttendanceRecord {
   lineTargetDepartment?: string;
   ipAddress?: string;
   deviceOs?: 'ios' | 'android' | 'desktop' | 'unknown';
+  deviceInfo?: string;
+  userAgent?: string;
+  qrVerificationCode?: string;
   updatedAt?: string;
 }
 
@@ -107,6 +130,65 @@ export interface LineNotificationLog {
 export interface AuthResponse {
   user: User;
   token: string;
+  refreshToken?: string;
+  expiresIn?: number;
+  sessionTimeoutMs?: number;
+}
+
+export type AuditAction =
+  | 'LOGIN_SUCCESS'
+  | 'LOGIN_FAILED'
+  | 'TOKEN_REFRESH'
+  | 'LOGOUT'
+  | 'PASSWORD_RESET'
+  | 'PASSWORD_REMOVE'
+  | 'USER_MUTATION'
+  | 'ROLE_CHANGE'
+  | 'STATUS_CHANGE'
+  | 'CHECK_IN'
+  | 'CHECK_OUT'
+  | 'ATTENDANCE_UPDATE'
+  | 'ATTENDANCE_DELETE'
+  | 'PROFILE_UPDATE'
+  | 'DOCUMENT_UPLOAD'
+  | 'EXPORT_REPORT'
+  | 'BACKUP_CREATE'
+  | 'BACKUP_RESTORE'
+  | 'SETTINGS_UPDATE'
+  | 'ADMIN_ACTION';
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp: string;
+  action: AuditAction;
+  userId?: string;
+  username?: string;
+  actorName?: string;
+  role?: Role | string;
+  targetId?: string;
+  targetName?: string;
+  ipAddress?: string;
+  userAgent?: string;
+  device?: string;
+  status: 'success' | 'failure';
+  reason?: string;
+  details?: string;
+}
+
+export interface BackupSnapshotInfo {
+  id: string;
+  filename: string;
+  type: 'daily' | 'manual' | 'snapshot';
+  createdAt: string;
+  thaiDate: string;
+  sizeBytes: number;
+  counts?: {
+    users: number;
+    departments: number;
+    locations: number;
+    attendance: number;
+  };
+  location: 'server' | 'cloud';
 }
 
 // 9 Required Rescue & Organization Departments

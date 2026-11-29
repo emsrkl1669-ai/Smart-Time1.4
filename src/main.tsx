@@ -1,6 +1,7 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
+import { AuthProvider } from './context/AuthContext.tsx';
 import './index.css';
 
 interface ErrorBoundaryState {
@@ -44,6 +45,8 @@ class AppErrorBoundary extends React.Component<{ children: React.ReactNode }, Er
 
 createRoot(document.getElementById('root')!).render(
   <AppErrorBoundary>
-    <App />
+    <AuthProvider>
+      <App />
+    </AuthProvider>
   </AppErrorBoundary>
 );

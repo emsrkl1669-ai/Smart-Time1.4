@@ -3,21 +3,25 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { User, Department, AttendanceRecord, SystemSettings, WorkLocation } from './types';
 import { api, getOfflineQueue, isOnline, subscribeToLocalMutations } from './services/api';
 import { testFirestoreConnection, subscribeToFirestoreRealtimeSync } from './services/firebase';
+import { useAuth } from './context/AuthContext';
 import { LoginModal } from './components/LoginModal';
 import { Navbar, DeviceMode } from './components/Navbar';
 import { CheckInCard } from './components/CheckInCard';
 import { UserAttendanceHistory } from './components/UserAttendanceHistory';
 import { AdminOverview } from './components/AdminOverview';
 import { AdminUserManagement } from './components/AdminUserManagement';
+import { AdminPersonnelDirectory } from './components/AdminPersonnelDirectory';
 import { AdminLocationManagement } from './components/AdminLocationManagement';
 import { AdminAttendanceTable } from './components/AdminAttendanceTable';
 import { AdminMapViewer } from './components/AdminMapViewer';
 import { AdminExportReports } from './components/AdminExportReports';
 import { AdminLineSettings } from './components/AdminLineSettings';
+import { AdminAuditLogs } from './components/AdminAuditLogs';
+import { UserProfilePanel } from './components/UserProfilePanel';
 import { MobileInstallPrompt } from './components/MobileInstallPrompt';
 import { ShareAppModal } from './components/ShareAppModal';
 import { DatabaseShieldModal } from './components/DatabaseShieldModal';
@@ -38,10 +42,14 @@ import {
   Battery,
   Signal,
   Compass,
+  ShieldCheck,
+  UserCheck,
+  FileSearch,
+  UserCog,
 } from 'lucide-react';
 
 export default function App() {
-  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const { user: currentUser, isInitializing, logout, updateUser } = useAuth();
   const [users, setUsers] = useState<User[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
   const [locations, setLocations] = useState<WorkLocation[]>([]);
@@ -50,8 +58,9 @@ export default function App() {
 
   // UI state
   const [adminTab, setAdminTab] = useState<
-    'overview' | 'checkin' | 'attendance' | 'locations' | 'map' | 'users' | 'reports' | 'line'
+    'overview' | 'checkin' | 'attendance' | 'personnel' | 'locations' | 'map' | 'users' | 'reports' | 'line' | 'audit'
   >('overview');
+  const [userSubTab, setUserSubTab] = useState<'checkin' | 'profile'>('checkin');
   const [deviceMode, setDeviceMode] = useState<DeviceMode>('desktop');
   const [isInstallModalOpen, setIsInstallModalOpen] = useState(false);
   const [isShareModalOpen, setIsShareModalOpen] = useState(false);
@@ -65,61 +74,144 @@ export default function App() {
   const [syncToast, setSyncToast] = useState<string | null>(null);
   const [currentTime, setCurrentTime] = useState<Date>(new Date());
   const lastKnownDbVersion = useRef<number>(0);
+  const currentUserRef = useRef<User | null>(null);
+  currentUserRef.current = currentUser;
 
-  // Initialize
-  useEffect(() => {
-    const savedUser = api.getCurrentUser();
-    if (savedUser) {
-      setCurrentUser(savedUser);
+  const loadAllData = useCallback(async () => {
+    const activeUser = currentUserRef.current;
+    if (!activeUser) return;
 
-      // Verify session with central database in background (handles changes made from other devices)
-      api.verifySession(savedUser.id).then((verified) => {
-        if (verified) {
-          setCurrentUser(verified);
+    try {
+      const [u, d, l, a, s] = await Promise.all([
+        api.getUsers(),
+        api.getDepartments(),
+        api.getLocations(),
+        api.getAttendance(activeUser.role === 'admin' ? undefined : { userId: activeUser.id }),
+        api.getSettings(),
+      ]);
+      setUsers(u);
+      setDepartments(d);
+      setLocations(l);
+      setAttendance(a);
+      setSettings(s);
+      const q = await getOfflineQueue();
+      setOfflineQueueCount(q.length);
+
+      const fresh = u.find((item) => item.id === activeUser.id);
+      if (fresh) {
+        if (fresh.status === 'inactive') {
+          await logout();
+          return;
         }
-      }).catch(() => {});
-    }
-
-    const initialQueue = getOfflineQueue();
-    setOfflineQueueCount(initialQueue.length);
-
-    // CRITICAL FOR RESTART & DEVICE REBOOT:
-    // If there were records saved right before phone restart/turn-off, immediately push to central database
-    if (initialQueue.length > 0 && isOnline()) {
-      api.syncOfflineData().then((res) => {
-        setOfflineQueueCount(getOfflineQueue().length);
-        loadAllData();
-        if (res.syncedCount > 0) {
-          setSyncToast(`กู้คืนและซิงค์ข้อมูลลงเวลาที่ค้างไว้ ${res.syncedCount} รายการเข้าฐานข้อมูลกลางเรียบร้อยแล้ว`);
-          setTimeout(() => setSyncToast(null), 4000);
+        if (
+          fresh.fullName !== activeUser.fullName ||
+          fresh.role !== activeUser.role ||
+          fresh.departmentId !== activeUser.departmentId ||
+          fresh.assignedLocationId !== activeUser.assignedLocationId ||
+          fresh.phoneNumber !== activeUser.phoneNumber ||
+          fresh.position !== activeUser.position ||
+          (fresh.documents?.length || 0) !== (activeUser.documents?.length || 0)
+        ) {
+          updateUser(fresh);
         }
-      }).catch((err) => {
-        console.warn('Initial boot sync notice:', err);
-      });
-    }
-
-    loadAllData();
-
-    // Validate Cloud Firestore Connection (smart-time-ca6f9)
-    testFirestoreConnection().then((res) => {
-      if (res.success) {
-        console.log('☁️ Cloud Firestore connected successfully (smart-time-ca6f9).');
-      } else {
-        console.warn('Cloud Firestore connection check note:', res.error);
       }
-    }).catch(() => {});
+    } catch (err) {
+      console.warn('Data fetch error:', err);
+    }
+  }, [logout, updateUser]);
 
-    // Synchronize Thai Real-Time from server
-    api.syncServerTime().catch(() => {});
+  const handleSyncOffline = useCallback(async () => {
+    const queue = await getOfflineQueue();
+    if (queue.length === 0 || !currentUserRef.current) return;
 
-    // Live clock ticker
+    setIsSyncing(true);
+    try {
+      const res = await api.syncOfflineData();
+      setSyncToast(res.message);
+      setTimeout(() => setSyncToast(null), 4000);
+      const remaining = await getOfflineQueue();
+      setOfflineQueueCount(remaining.length);
+      await loadAllData();
+    } catch (e: any) {
+      console.error('Sync failed', e);
+    } finally {
+      setIsSyncing(false);
+    }
+  }, [loadAllData]);
+
+  // Live clock & online/offline listeners (global)
+  useEffect(() => {
     const clockTimer = setInterval(() => {
       setCurrentTime(new Date());
     }, 1000);
 
-    // Central Database real-time sync polling (every 15s):
-    // Checks lightweight /api/sync-check version (0 Firestore reads on Express server); if DB changed on ANY device, reloads data
+    api.syncServerTime().catch(() => {});
+
+    const handleOnline = () => {
+      setNetworkOnline(true);
+      api.syncServerTime().catch(() => {});
+      if (currentUserRef.current) {
+        handleSyncOffline();
+        loadAllData();
+      }
+    };
+    const handleOffline = () => {
+      setNetworkOnline(false);
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    return () => {
+      clearInterval(clockTimer);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [handleSyncOffline, loadAllData]);
+
+  // Authenticated-only sync, data loading & offline queue recovery
+  useEffect(() => {
+    if (!currentUser) {
+      setUsers([]);
+      setAttendance([]);
+      return;
+    }
+
+    let cancelled = false;
+    (async () => {
+      const initialQueue = await getOfflineQueue();
+      if (cancelled) return;
+      setOfflineQueueCount(initialQueue.length);
+
+      if (initialQueue.length > 0 && isOnline()) {
+        try {
+          const res = await api.syncOfflineData();
+          if (cancelled) return;
+          const remaining = await getOfflineQueue();
+          setOfflineQueueCount(remaining.length);
+          loadAllData();
+          if (res.syncedCount > 0) {
+            setSyncToast(`กู้คืนและซิงค์ข้อมูลลงเวลาที่ค้างไว้ ${res.syncedCount} รายการเข้าฐานข้อมูลกลางเรียบร้อยแล้ว`);
+            setTimeout(() => setSyncToast(null), 4000);
+          }
+        } catch (err) {
+          console.warn('Initial boot sync notice:', err);
+        }
+      }
+    })();
+
+    loadAllData();
+
+    testFirestoreConnection()
+      .then((res) => {
+        if (res.success && import.meta.env.DEV) {
+          console.log('☁️ Cloud Firestore connected successfully.');
+        }
+      })
+      .catch(() => {});
+
     const pollSync = async () => {
+      if (!currentUserRef.current) return;
       if (typeof document !== 'undefined' && document.visibilityState === 'visible' && isOnline()) {
         try {
           const syncStatus = await api.checkSync();
@@ -131,30 +223,24 @@ export default function App() {
               await loadAllData();
             }
           }
-        } catch {
-          // offline or silent
-        }
+        } catch {}
       }
     };
 
     const dbPollTimer = setInterval(pollSync, 15000);
-
-    // Instant local synchronization across browser tabs/windows
     const unsubscribeMutations = subscribeToLocalMutations(() => {
       loadAllData();
     });
-
-    // Real-time Cloud Firestore subscription (single _meta/sync doc)
     const unsubscribeRealtime = subscribeToFirestoreRealtimeSync(() => {
       loadAllData();
     });
 
     let lastFocusCheckMs = 0;
-    const handleVisibilityOrFocus = () => {
+    const handleVisibilityOrFocus = async () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      if (!isOnline()) return;
+      if (!isOnline() || !currentUserRef.current) return;
 
-      const pending = getOfflineQueue();
+      const pending = await getOfflineQueue();
       if (pending.length > 0) {
         handleSyncOffline();
       }
@@ -169,45 +255,31 @@ export default function App() {
     window.addEventListener('focus', handleVisibilityOrFocus);
     window.addEventListener('pageshow', handleVisibilityOrFocus);
 
-    // Online / Offline event listeners
-    const handleOnline = () => {
-      setNetworkOnline(true);
-      handleSyncOffline();
-      api.syncServerTime().catch(() => {});
-      loadAllData();
-    };
-    const handleOffline = () => {
-      setNetworkOnline(false);
-    };
-
-    window.addEventListener('online', handleOnline);
-    window.addEventListener('offline', handleOffline);
-
     return () => {
-      clearInterval(clockTimer);
+      cancelled = true;
       clearInterval(dbPollTimer);
       unsubscribeMutations();
       unsubscribeRealtime();
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
       window.removeEventListener('focus', handleVisibilityOrFocus);
       window.removeEventListener('pageshow', handleVisibilityOrFocus);
-      window.removeEventListener('online', handleOnline);
-      window.removeEventListener('offline', handleOffline);
     };
-  }, []);
+  }, [currentUser?.id, loadAllData, handleSyncOffline]);
 
   const handleManualRefresh = async () => {
     setIsRefreshing(true);
     let syncedCount = 0;
     try {
-      if (getOfflineQueue().length > 0 && isOnline()) {
+      const pending = await getOfflineQueue();
+      if (pending.length > 0 && isOnline()) {
         const syncRes = await api.syncOfflineData();
         syncedCount = syncRes.syncedCount;
       }
       await loadAllData();
-      const feedbackMsg = syncedCount > 0
-        ? `ซิงค์ข้อมูลออฟไลน์ ${syncedCount} รายการ และบันทึกข้อมูลเข้าฐานข้อมูลกลางเรียบร้อยแล้ว`
-        : 'ฐานข้อมูลกลางปลอดภัย: ตรวจสอบและซิงค์ข้อมูลล่าสุดเรียบร้อยแล้ว';
+      const feedbackMsg =
+        syncedCount > 0
+          ? `ซิงค์ข้อมูลออฟไลน์ ${syncedCount} รายการ และบันทึกข้อมูลเข้าฐานข้อมูลกลางเรียบร้อยแล้ว`
+          : 'ฐานข้อมูลกลางปลอดภัย: ตรวจสอบและซิงค์ข้อมูลล่าสุดเรียบร้อยแล้ว';
       setSyncToast(feedbackMsg);
       setTimeout(() => setSyncToast(null), 3500);
     } catch (e: any) {
@@ -219,73 +291,32 @@ export default function App() {
     }
   };
 
-  const loadAllData = async () => {
-    try {
-      const [u, d, l, a, s] = await Promise.all([
-        api.getUsers(),
-        api.getDepartments(),
-        api.getLocations(),
-        api.getAttendance(),
-        api.getSettings(),
-      ]);
-      setUsers(u);
-      setDepartments(d);
-      setLocations(l);
-      setAttendance(a);
-      setSettings(s);
-      setOfflineQueueCount(getOfflineQueue().length);
-
-      // Keep active currentUser in sync with updated user profile
-      setCurrentUser((prev) => {
-        if (!prev) return null;
-        const fresh = u.find((item) => item.id === prev.id);
-        if (fresh) {
-          if (fresh.status === 'inactive') {
-            api.logout();
-            return null;
-          }
-          api.setCurrentUser(fresh);
-          return fresh;
-        }
-        return prev;
-      });
-    } catch (err) {
-      console.warn('Initial data fetch error:', err);
-    }
-  };
-
-  const handleSyncOffline = async () => {
-    const queue = getOfflineQueue();
-    if (queue.length === 0) return;
-
-    setIsSyncing(true);
-    try {
-      const res = await api.syncOfflineData();
-      setSyncToast(res.message);
-      setTimeout(() => setSyncToast(null), 4000);
-      setOfflineQueueCount(0);
-      loadAllData();
-    } catch (e: any) {
-      console.error('Sync failed', e);
-    } finally {
-      setIsSyncing(false);
-    }
-  };
-
   const handleLoginSuccess = (user: User) => {
-    setCurrentUser(user);
-    loadAllData();
     if (user.role === 'admin') {
       setAdminTab('overview');
     } else {
       setAdminTab('checkin');
+      setUserSubTab('checkin');
     }
   };
 
   const handleLogout = () => {
-    api.logout();
-    setCurrentUser(null);
+    logout().catch(() => {});
   };
+
+  if (isInitializing) {
+    return (
+      <div className="min-h-dvh w-full bg-slate-900 text-white flex flex-col items-center justify-center p-6 gap-4">
+        <div className="p-3.5 bg-gradient-to-tr from-indigo-600 to-emerald-500 rounded-2xl shadow-lg shadow-indigo-600/30 animate-pulse">
+          <ShieldCheck className="w-9 h-9 text-white" />
+        </div>
+        <div className="text-center space-y-1">
+          <h1 className="text-lg font-bold tracking-tight">Smart Time Attendance</h1>
+          <p className="text-xs text-slate-300">กำลังตรวจสอบสิทธิ์การเข้าใช้งาน (JWT Session)...</p>
+        </div>
+      </div>
+    );
+  }
 
   if (!currentUser) {
     return <LoginModal onLoginSuccess={handleLoginSuccess} />;
@@ -376,6 +407,19 @@ export default function App() {
 
             <button
               type="button"
+              onClick={() => setAdminTab('personnel')}
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
+                adminTab === 'personnel'
+                  ? 'bg-indigo-600 text-white shadow-xs'
+                  : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <UserCheck className="w-4 h-4" />
+              <span>บุคลากรทั้งหมด</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setAdminTab('locations')}
               className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
                 adminTab === 'locations'
@@ -423,7 +467,7 @@ export default function App() {
               }`}
             >
               <FileSpreadsheet className="w-4 h-4" />
-              <span>ดึงรายงาน Excel / CSV</span>
+              <span>ดึงรายงาน Excel / PDF</span>
             </button>
 
             <button
@@ -438,6 +482,19 @@ export default function App() {
               <Bell className="w-4 h-4" />
               <span>ตั้งค่า LINE Notify</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => setAdminTab('audit')}
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
+                adminTab === 'audit'
+                  ? 'bg-indigo-600 text-white shadow-xs'
+                  : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <FileSearch className="w-4 h-4" />
+              <span>Audit Log</span>
+            </button>
           </div>
         </div>
       )}
@@ -450,7 +507,8 @@ export default function App() {
               users={users}
               departments={departments}
               records={attendance}
-              onNavigateTab={(tab) => setAdminTab(tab as any)}
+              settings={settings}
+              onNavigateTab={(tab) => setAdminTab(tab)}
             />
           )}
 
@@ -473,6 +531,15 @@ export default function App() {
               users={users}
               workLocations={locations}
               onRefresh={loadAllData}
+            />
+          )}
+
+          {adminTab === 'personnel' && (
+            <AdminPersonnelDirectory
+              users={users}
+              departments={departments}
+              onRefresh={loadAllData}
+              onJumpToManageUsers={() => setAdminTab('users')}
             />
           )}
 
@@ -522,16 +589,63 @@ export default function App() {
               onRefresh={loadAllData}
             />
           )}
+
+          {adminTab === 'audit' && <AdminAuditLogs />}
         </>
       ) : (
-        <div className="space-y-6">
-          <CheckInCard
-            currentUser={currentUser}
-            workLocations={locations}
-            enforceGeofence={Boolean(settings?.enforceLocationGeofence)}
-            onAttendanceSuccess={loadAllData}
-          />
-          <UserAttendanceHistory records={userAttendanceRecords} />
+        <div className="space-y-4 sm:space-y-5">
+          {/* Employee & Volunteer Navigation Sub-Tabs */}
+          <div className="bg-white rounded-2xl p-1.5 border border-slate-200 shadow-xs inline-flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              onClick={() => setUserSubTab('checkin')}
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
+                userSubTab === 'checkin'
+                  ? 'bg-indigo-600 text-white shadow-xs'
+                  : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <Clock className="w-4 h-4" />
+              <span>
+                {currentUser.role === 'volunteer'
+                  ? 'ลงเวลา & บันทึกภารกิจอาสา'
+                  : 'ลงเวลาเข้า-ออกงาน'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setUserSubTab('profile')}
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
+                userSubTab === 'profile'
+                  ? 'bg-indigo-600 text-white shadow-xs'
+                  : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <UserCog className="w-4 h-4" />
+              <span>ข้อมูลส่วนตัว & เอกสารแนบ</span>
+            </button>
+          </div>
+
+          {userSubTab === 'checkin' ? (
+            <div className="space-y-6">
+              <CheckInCard
+                currentUser={currentUser}
+                workLocations={locations}
+                enforceGeofence={Boolean(settings?.enforceLocationGeofence)}
+                onAttendanceSuccess={loadAllData}
+              />
+              <UserAttendanceHistory records={userAttendanceRecords} />
+            </div>
+          ) : (
+            <UserProfilePanel
+              user={currentUser}
+              onUserUpdated={(updated) => {
+                updateUser(updated);
+                loadAllData();
+              }}
+            />
+          )}
         </div>
       )}
     </div>

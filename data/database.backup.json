@@ -8,13 +8,13 @@
       "phoneNumber": "082-224-2932",
       "id": "usr_001_sataporn",
       "departmentName": "บริหาร",
-      "password": "123456",
       "assignedLocationId": "loc_bualuang_hq",
       "fullName": "นางสาวศาตพร ภูมิโคกรักษ์",
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
       "departmentId": "dep_admin_mgmt",
       "role": "admin",
-      "status": "active"
+      "status": "active",
+      "passwordHash": "$2b$10$TylEb1p.Y3GyDiWCFO0MHelKYK3syV2bfKX4pLwkNpSUBtBmYVXS."
     },
     {
       "createdAt": "2026-11-04T01:31:07.973Z",
@@ -26,11 +26,11 @@
       "departmentName": "ทั่วไป",
       "phoneNumber": "091-712-6204",
       "fullName": "นางสาวอลีนา กล่ำแสง",
-      "password": "123456",
       "status": "active",
       "assignedLocationId": "loc_bualuang_hq",
       "employeeCode": "05",
-      "id": "usr_003_aleena"
+      "id": "usr_003_aleena",
+      "passwordHash": "$2b$10$V.uXy2Zv5JrUHAsfNGMAXeQ6AELJrPhs2uzD8pPmfz7cHNYlEparu"
     },
     {
       "departmentName": "บริจาค",
@@ -39,14 +39,14 @@
       "position": "เจ้าหน้าที่ฝ่ายรับบริจาค",
       "role": "employee",
       "employeeCode": "04",
-      "password": "123456",
       "fullName": "นางบัญทิตตา เตชอมรเลิศ",
       "status": "active",
       "username": "bantitta",
       "phoneNumber": "085-127-7053",
       "assignedLocationId": "loc_bualuang_hq",
       "departmentId": "dep_donation",
-      "createdAt": "2026-11-04T01:31:07.973Z"
+      "createdAt": "2026-11-04T01:31:07.973Z",
+      "passwordHash": "$2b$10$fT7JnCoEB89Mkx.EJk/n8eBBiC6rWIjzba7Zd1b9rA2BXCRPuHaIG"
     },
     {
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
@@ -59,10 +59,10 @@
       "position": "เจ้าหน้าที่ฝ่ายรับบริจาค",
       "departmentName": "บริจาค",
       "fullName": "นางสาวเหมือนฤทัย มนัสน้อม",
-      "password": "123456",
       "departmentId": "dep_donation",
       "id": "usr_005_mueanruethai",
-      "role": "employee"
+      "role": "employee",
+      "passwordHash": "$2b$10$NC/9HImd8wWioANSwQsXoOzSUVCIbFFrA8JssCDfTJJ.qgEywB7Ki"
     },
     {
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
@@ -73,12 +73,12 @@
       "role": "employee",
       "phoneNumber": "099-449-7325",
       "fullName": "นางชญานิษฐ์ หังสวนัส",
-      "password": "123456",
       "id": "usr_006_chayanit",
       "position": "เจ้าหน้าที่บัญชี/ธุรการ",
       "createdAt": "2026-11-04T01:31:07.973Z",
       "assignedLocationId": "loc_bualuang_hq",
-      "departmentId": "dep_accounting"
+      "departmentId": "dep_accounting",
+      "passwordHash": "$2b$10$kpjRuole4ra3TWmmc024X.1b5aZfVta0xYEFd7RkXmS/Q9bdrmaD."
     },
     {
       "id": "usr_007_sakorn",
@@ -88,13 +88,13 @@
       "phoneNumber": "089-506-8299",
       "username": "sakorn",
       "position": "ผู้ช่วยจัดการ-ฝ่ายกู้ชีพ กู้ภัย",
-      "password": "123456",
       "fullName": "นายสาคร เขจรลาภ",
       "status": "active",
       "assignedLocationId": "loc_bualuang_hq",
       "departmentId": "dep_ems_rescue",
       "role": "employee",
-      "createdAt": "2026-11-04T01:31:07.973Z"
+      "createdAt": "2026-11-04T01:31:07.973Z",
+      "passwordHash": "$2b$10$RRmkdJQOc/39BCMQJsAoYuAx0UDUn1ETt/0FQnVLCy7gd53us7Aq."
     },
     {
       "employeeCode": "003-403",
@@ -109,8 +109,8 @@
       "createdAt": "2026-11-04T01:31:07.973Z",
       "departmentId": "dep_ems_rescue",
       "status": "active",
-      "password": "123456",
-      "fullName": "นายสุรชัย สุดามา"
+      "fullName": "นายสุรชัย สุดามา",
+      "passwordHash": "$2b$10$UxHZ0RG3v6Aw5j0x45GXfewOcvFlguXWsBQfe5MttfL0flgrHRCgm"
     },
     {
       "status": "active",
@@ -120,13 +120,13 @@
       "username": "prasert",
       "phoneNumber": "086-975-0263",
       "fullName": "นายประเสริฐ เหล่ายนขาม",
-      "password": "123456",
       "employeeCode": "004-401",
       "position": "เจ้าหน้าที่ห้องวิทยุ 1",
       "createdAt": "2026-11-04T01:31:07.973Z",
       "id": "usr_009_prasert",
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
-      "departmentName": "กู้ชีพ-กู้ภัย"
+      "departmentName": "กู้ชีพ-กู้ภัย",
+      "passwordHash": "$2b$10$I792WVeeZcMzyGTuXpPZeuuMao22AQbaUkoOJHagZoOQWSi7eMPHS"
     },
     {
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
@@ -142,7 +142,7 @@
       "employeeCode": "006-402",
       "position": "ผู้ช่วยหัวหน้าชุดฎิบัติการ งานกู้ชีพ-กู้ภัย 402",
       "fullName": "นายวุฒิชัย ไชยดรุณ์",
-      "password": "123456"
+      "passwordHash": "$2b$10$r5rLtjypTgsKC5FRygW4deDug83.xA/aejPpRrZNjEWkGGY/e6Qt."
     },
     {
       "departmentId": "dep_rescue",
@@ -151,14 +151,14 @@
       "status": "active",
       "fullName": "นายนราพงษ์ สุขมาก",
       "employeeCode": "402",
-      "password": "123456",
       "position": "เจ้าหน้าที่กู้ภัย402",
       "assignedLocationId": "loc_bualuang_hq",
       "createdAt": "2026-11-04T01:31:07.974Z",
       "role": "employee",
       "phoneNumber": "092-767-0711",
       "id": "usr_011_narapong402",
-      "departmentName": "กู้ภัย"
+      "departmentName": "กู้ภัย",
+      "passwordHash": "$2b$10$oijzHzNkQyRDhZRMHGcf/.eaes7IP9zFKRu/jp/HpO3HkIQYQThBC"
     },
     {
       "role": "employee",
@@ -166,7 +166,6 @@
       "assignedLocationId": "loc_bualuang_hq",
       "username": "kritsada404",
       "phoneNumber": "063-401-6244",
-      "password": "123456",
       "fullName": "นายกฤษฎา ชัยสุวรรณ์",
       "employeeCode": "005-404",
       "status": "active",
@@ -174,7 +173,8 @@
       "id": "usr_012_kritsada404",
       "createdAt": "2026-11-04T01:31:07.974Z",
       "departmentName": "กู้ชีพ-กู้ภัย",
-      "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)"
+      "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
+      "passwordHash": "$2b$10$OP5Os55ikmPmHCobtyl59eYII7D6oIGutDDhI7uX4z.m3AVfzFVxq"
     },
     {
       "username": "sutthiphong401",
@@ -186,11 +186,11 @@
       "id": "usr_013_sutthiphong401",
       "employeeCode": "404",
       "role": "employee",
-      "password": "123456",
       "fullName": "นายสุทธิพงศ์ สังขะโพธิ",
       "position": "เจ้าหน้าที่กู้ภัย401",
       "assignedLocationId": "loc_bualuang_hq",
-      "status": "active"
+      "status": "active",
+      "passwordHash": "$2b$10$VYgylrnCZf6fh2XlHpr0UuAxxxZNJxVbCiO6DsTkkz5/by4XQu.u6"
     },
     {
       "phoneNumber": "097-079-2942",
@@ -203,10 +203,10 @@
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
       "position": "ผู้ช่วยหัวหน้าชุดฎิบัติการ งานกู้ชีพ-กู้ภัย405",
       "role": "employee",
-      "password": "123456",
       "status": "active",
       "employeeCode": "007-405",
-      "fullName": "นายสิทธิศักดิ์ หมู่เพชร"
+      "fullName": "นายสิทธิศักดิ์ หมู่เพชร",
+      "passwordHash": "$2b$10$ZD6W.aErgnqLZcqT7q4dZOQAofapkbwzi.plc9ZGQjekHde1fEm2u"
     },
     {
       "departmentName": "กู้ภัย",
@@ -217,12 +217,12 @@
       "role": "employee",
       "departmentId": "dep_rescue",
       "phoneNumber": "084-228-1981",
-      "password": "123456",
       "fullName": "นายธนกร วานิชสุจิต",
       "createdAt": "2026-11-04T01:31:07.974Z",
       "id": "usr_015_thanakorn405",
       "assignedLocationId": "loc_bualuang_hq",
-      "status": "active"
+      "status": "active",
+      "passwordHash": "$2b$10$LLG9RYfINop4dQ2CRltui..Qzp0n0X0XOyusmJ2J/uCIrjieA6q1S"
     },
     {
       "assignedLocationId": "loc_bualuang_hq",
@@ -236,9 +236,9 @@
       "id": "usr_016_anan403",
       "createdAt": "2026-11-04T01:31:07.974Z",
       "employeeCode": "403",
-      "password": "123456",
       "fullName": "นายอนันต์ ทองชำนาญ",
-      "position": "เจ้าหน้าที่กู้ภัย403"
+      "position": "เจ้าหน้าที่กู้ภัย403",
+      "passwordHash": "$2b$10$YMST7O74QJILgKah.Thf.OuYTLJHLkzDBb2HSFuACJh012OKp3FEK"
     },
     {
       "id": "usr_017_samart401",
@@ -247,14 +247,14 @@
       "position": "เจ้าหน้าที่กู้ภัย401",
       "phoneNumber": "088-497-0326",
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
-      "password": "123456",
       "departmentId": "dep_rescue",
       "fullName": "นายสามารถ ทองพงษ์พันธิ์",
       "status": "active",
       "username": "samart401",
       "assignedLocationId": "loc_bualuang_hq",
       "employeeCode": "401",
-      "role": "employee"
+      "role": "employee",
+      "passwordHash": "$2b$10$rAl4NonCQspjNOgPu1wXe.U7ULJIjkr1Pv0UpH618FpB4m8peVbrC"
     },
     {
       "username": "phitsamai",
@@ -266,11 +266,11 @@
       "role": "employee",
       "employeeCode": "07",
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
-      "password": "123456",
       "fullName": "นางสาวพิศมัย กมลโภชน์",
       "position": "แม่บ้าน",
       "status": "active",
-      "phoneNumber": "094-645-0214"
+      "phoneNumber": "094-645-0214",
+      "passwordHash": "$2b$10$SwWpUt79YDBA4ykBJHOHTud7qt4ugCAhRFdCbMLSARzm.OraVSPkq"
     },
     {
       "employeeCode": "06",
@@ -279,14 +279,14 @@
       "username": "kanokwan",
       "position": "แม่บ้าน",
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
-      "password": "123456",
       "fullName": "นางสาวกนกวรรณ สุพลวงษ์",
       "departmentName": "แม่บ้าน",
       "departmentId": "dep_housekeeping",
       "createdAt": "2026-11-04T01:31:07.974Z",
       "phoneNumber": "062-380-9778",
       "assignedLocationId": "loc_bualuang_hq",
-      "id": "usr_019_kanokwan"
+      "id": "usr_019_kanokwan",
+      "passwordHash": "$2b$10$f.fh8NXMh2XtVRz.qeC4uO1h9xfUXl7I3mYpmhiQTRWF/vWjcs8Mm"
     },
     {
       "phoneNumber": "062-243-5967",
@@ -297,12 +297,12 @@
       "departmentId": "dep_security",
       "fullName": "นายบุญมี พูนเพิ่มคล้าย",
       "departmentName": "รปภ.",
-      "password": "123456",
       "username": "boonmee",
       "createdAt": "2026-11-04T01:31:07.974Z",
       "assignedLocationId": "loc_bualuang_hq",
       "status": "active",
-      "employeeCode": "08"
+      "employeeCode": "08",
+      "passwordHash": "$2b$10$INFnncOXXaa/uRZMASIQG.eU2R1SmiaRDSczMP8MMrnvhVno0oajW"
     },
     {
       "role": "employee",
@@ -314,11 +314,11 @@
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
       "phoneNumber": "092-997-8128",
       "createdAt": "2026-11-04T01:31:07.974Z",
-      "password": "123456",
       "fullName": "นายยงยศ อินทบาล",
       "departmentId": "dep_security",
       "departmentName": "รปภ.",
-      "position": "เจ้าหน้าที่รักษาความปลอดภัย"
+      "position": "เจ้าหน้าที่รักษาความปลอดภัย",
+      "passwordHash": "$2b$10$Wey/YffRJ6dgSkoNgmsUSeHL5rC3NkPzj.heXyH/FhXzcX0mwSA.6"
     },
     {
       "employeeCode": "400",
@@ -332,9 +332,9 @@
       "assignedLocationId": "loc_bualuang_hq",
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
       "createdAt": "2026-11-04T01:31:07.974Z",
-      "password": "123456",
       "departmentId": "dep_general",
-      "fullName": "นายสุรพล ยนต์พล"
+      "fullName": "นายสุรพล ยนต์พล",
+      "passwordHash": "$2b$10$kq0sn52Co2llsQM3wFTZMeKhE6JX1TN4aJtvM6YuJCNDfg5jgaS3y"
     },
     {
       "employeeCode": "404",
@@ -342,7 +342,6 @@
       "createdAt": "2026-11-04T01:31:07.974Z",
       "departmentName": "กู้ภัย",
       "fullName": "นายชยานันท์ ปิดตานัง",
-      "password": "123456",
       "status": "active",
       "id": "usr_023_chayanan404",
       "role": "employee",
@@ -350,14 +349,14 @@
       "departmentId": "dep_rescue",
       "phoneNumber": "097-949-1425",
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
-      "username": "chayanan404"
+      "username": "chayanan404",
+      "passwordHash": "$2b$10$Vqgw8mAj9AoKsMbkxJsfOupaB0tlNC1MgRRFobuSv1o2v4YoRjieW"
     },
     {
       "departmentId": "dep_rescue",
       "id": "usr_024_vol302",
       "createdAt": "2026-11-04T01:31:07.974Z",
       "fullName": "นายณรงค์ศักดิ์ สัตตบรรณ",
-      "password": "123456",
       "position": "อาสากู้ชีพ-กู้ภัย 302",
       "assignedLocationId": "loc_bualuang_hq",
       "status": "active",
@@ -366,7 +365,8 @@
       "role": "volunteer",
       "departmentName": "กู้ภัย",
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
-      "phoneNumber": "062-408-2612"
+      "phoneNumber": "062-408-2612",
+      "passwordHash": "$2b$10$4vpSND.JKU0E/veWQzwS4.fI7x/BvfOOoOxJ47OcGFGVmCi2PNkeq"
     },
     {
       "status": "active",
@@ -378,16 +378,15 @@
       "departmentId": "dep_rescue",
       "departmentName": "กู้ภัย",
       "fullName": "นายสาโรจน์ เพ็งนารีย์",
-      "password": "123456",
       "assignedLocationId": "loc_bualuang_hq",
       "position": "อาสากู้ชีพ-กู้ภัย 303",
       "employeeCode": "VOL-303",
-      "phoneNumber": "095-628-2977"
+      "phoneNumber": "095-628-2977",
+      "passwordHash": "$2b$10$4wYRfiq1rCDmRmrpxVJ3vOl5fsH/gcrmUF3Uhj9IcQvqoI2qzfbUm"
     },
     {
       "employeeCode": "VOL-304",
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
-      "password": "123456",
       "assignedLocationId": "loc_bualuang_hq",
       "fullName": "นายธิติ สงวนสุข",
       "position": "อาสากู้ชีพ-กู้ภัย 304",
@@ -398,7 +397,8 @@
       "departmentId": "dep_rescue",
       "createdAt": "2026-11-04T01:31:07.974Z",
       "id": "usr_026_vol304",
-      "phoneNumber": "083-241-6928"
+      "phoneNumber": "083-241-6928",
+      "passwordHash": "$2b$10$3kbqylllI6xsvw9o7JGnj.KWY68o385iN6ZebuFZTRYG/9vvDFDuu"
     },
     {
       "assignedLocationId": "loc_bualuang_hq",
@@ -410,18 +410,17 @@
       "position": "อาสากู้ชีพ-กู้ภัย 305",
       "status": "active",
       "id": "usr_027_vol305",
-      "password": "123456",
       "fullName": "นายจิรายุ ศิริมา",
       "username": "vol305",
       "departmentId": "dep_rescue",
-      "createdAt": "2026-11-04T01:31:07.974Z"
+      "createdAt": "2026-11-04T01:31:07.974Z",
+      "passwordHash": "$2b$10$TBiCV7NHDZr/Qfp/WE3TRecnHHhEeZJ1NpRMeME4b7rGMdwesUp/G"
     },
     {
       "phoneNumber": "081-847-1662",
       "employeeCode": "VOL-306",
       "position": "อาสากู้ชีพ-กู้ภัย 306",
       "fullName": "นายธรรมชาติ อุบลวรกุล",
-      "password": "123456",
       "id": "usr_028_vol306",
       "status": "active",
       "role": "volunteer",
@@ -430,7 +429,8 @@
       "createdAt": "2026-11-04T01:31:07.974Z",
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
       "departmentId": "dep_rescue",
-      "departmentName": "กู้ภัย"
+      "departmentName": "กู้ภัย",
+      "passwordHash": "$2b$10$vLGNjNDi5dbfMfU1LE5L1uEtoydXa4.JciE/WEAIlYX1YWPxxMfV6"
     },
     {
       "role": "volunteer",
@@ -441,18 +441,17 @@
       "id": "usr_029_vol308",
       "phoneNumber": "063-153-9866",
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
-      "password": "123456",
       "employeeCode": "VOL-308",
       "fullName": "นางสาวอัจฉริยา รื่นสดงาม",
       "departmentName": "กู้ภัย",
       "position": "อาสากู้ชีพ-กู้ภัย 308",
-      "createdAt": "2026-11-04T01:31:07.974Z"
+      "createdAt": "2026-11-04T01:31:07.974Z",
+      "passwordHash": "$2b$10$Eo72y.ardslQYa0mxjcA8eD/0DQ.cq8ZUmWF.VVNtAO6kSDqfYNW."
     },
     {
       "status": "active",
       "position": "อาสากู้ชีพ-กู้ภัย 310",
       "fullName": "นางสาวปาริชาต สิทธิกูล",
-      "password": "123456",
       "departmentName": "กู้ภัย",
       "createdAt": "2026-11-04T01:31:07.974Z",
       "departmentId": "dep_rescue",
@@ -462,7 +461,8 @@
       "assignedLocationId": "loc_bualuang_hq",
       "employeeCode": "VOL-310",
       "username": "vol310",
-      "phoneNumber": "082-634-1974"
+      "phoneNumber": "082-634-1974",
+      "passwordHash": "$2b$10$xZ9U0iLFG5PkF4kL16dryu7M12eR6x0gxMX3OLs5TnmjQkgEUo2Xq"
     },
     {
       "username": "vol311",
@@ -476,9 +476,9 @@
       "createdAt": "2026-11-04T01:31:07.974Z",
       "id": "usr_031_vol311",
       "fullName": "นายนันทพงศ์ ถิรคุณานนท์",
-      "password": "123456",
       "employeeCode": "VOL-311",
-      "position": "อาสากู้ชีพ-กู้ภัย 311"
+      "position": "อาสากู้ชีพ-กู้ภัย 311",
+      "passwordHash": "$2b$10$hD3NktUjhdthnDMlfX4Yx.ZjBjJ6J4ot5sxtHpsfXdLfEp9..YQEW"
     },
     {
       "id": "usr_032_vol312",
@@ -491,10 +491,10 @@
       "position": "อาสากู้ชีพ-กู้ภัย 312",
       "createdAt": "2026-11-04T01:31:07.974Z",
       "employeeCode": "VOL-312",
-      "password": "123456",
       "departmentName": "กู้ภัย",
       "role": "volunteer",
-      "fullName": "นางสาวปิยธิดา จันทะขิน"
+      "fullName": "นางสาวปิยธิดา จันทะขิน",
+      "passwordHash": "$2b$10$sH9eJpyNPDuiinA5RYDQXehr/62jKkAI2SxAZt1w0xvzFI8a95qxe"
     },
     {
       "departmentId": "dep_rescue",
@@ -504,20 +504,19 @@
       "createdAt": "2026-11-04T01:31:07.974Z",
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
       "fullName": "นายทรงกรต ป้อมคำ",
-      "password": "123456",
       "username": "vol313",
       "employeeCode": "VOL-313",
       "phoneNumber": "095-956-3471",
       "role": "volunteer",
       "status": "active",
-      "departmentName": "กู้ภัย"
+      "departmentName": "กู้ภัย",
+      "passwordHash": "$2b$10$kKvNrOMU4uA.fzBkwJnW3.C9SEib7v3At/XM4f5EauBnW0j0kb/7u"
     },
     {
       "id": "usr_034_vol314",
       "status": "active",
       "assignedLocationId": "loc_bualuang_hq",
       "employeeCode": "VOL-314",
-      "password": "123456",
       "fullName": "นายภาณุวัฒน์ เหลืองตระกูล",
       "createdAt": "2026-11-04T01:31:07.974Z",
       "position": "อาสากู้ชีพ-กู้ภัย 314",
@@ -526,7 +525,8 @@
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
       "phoneNumber": "099-981-8908",
       "departmentName": "กู้ภัย",
-      "role": "volunteer"
+      "role": "volunteer",
+      "passwordHash": "$2b$10$32DU2fHyC6z14FtbcvxhQO/szZnpqp9BhnqNNZsR2QuX7dm3n8GL6"
     },
     {
       "username": "vol315",
@@ -537,12 +537,12 @@
       "employeeCode": "VOL-315",
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
       "role": "volunteer",
-      "password": "123456",
       "createdAt": "2026-11-04T01:31:07.974Z",
       "assignedLocationId": "loc_bualuang_hq",
       "id": "usr_035_vol315",
       "fullName": "นายทรงวุฒิ กล่อมเกลี้ยง",
-      "position": "อาสากู้ชีพ-กู้ภัย 315"
+      "position": "อาสากู้ชีพ-กู้ภัย 315",
+      "passwordHash": "$2b$10$DSvvd8xqLkd5XnWu9yhRDuNHzwiSPH0ur.cLVd1Ihk3QodF39I2fm"
     },
     {
       "role": "volunteer",
@@ -552,16 +552,15 @@
       "phoneNumber": "061-442-0356",
       "position": "อาสากู้ชีพ-กู้ภัย 316",
       "fullName": "นายวรวุฒิ เอี่ยมสำอางค์",
-      "password": "123456",
       "departmentName": "กู้ภัย",
       "username": "vol316",
       "departmentId": "dep_rescue",
       "createdAt": "2026-11-04T01:31:07.974Z",
       "status": "active",
-      "id": "usr_036_vol316"
+      "id": "usr_036_vol316",
+      "passwordHash": "$2b$10$88r7BQ5F/74uMzFIlPILz.6fZfBtlz9BC8xRukn79btR6308lbVD."
     },
     {
-      "password": "123456",
       "role": "volunteer",
       "createdAt": "2026-11-04T01:31:07.974Z",
       "fullName": "นายพงษ์พิพัฒน์ เพ็งนารีย์",
@@ -574,10 +573,10 @@
       "employeeCode": "VOL-317",
       "id": "usr_037_vol317",
       "username": "vol317",
-      "departmentName": "กู้ภัย"
+      "departmentName": "กู้ภัย",
+      "passwordHash": "$2b$10$MLk6LRHuYCSaXURc3olKTODgM5i2HsaiG7LYhKQ27b6s..v0pb2my"
     },
     {
-      "password": "123456",
       "fullName": "นายพจนารถ ธัญธนาพงศ์",
       "status": "active",
       "departmentName": "กู้ภัย",
@@ -590,7 +589,8 @@
       "employeeCode": "VOL-318",
       "phoneNumber": "086-365-9202",
       "username": "vol318",
-      "assignedLocationId": "loc_bualuang_hq"
+      "assignedLocationId": "loc_bualuang_hq",
+      "passwordHash": "$2b$10$nFHmKlFrYKHYdn0qOoM2R.Lj3l87bDzAbqeux2W/AKTZ2Vy1q4Mim"
     },
     {
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
@@ -598,7 +598,6 @@
       "id": "usr_039_vol319",
       "fullName": "นายมณเทียร ยืนนาน",
       "role": "volunteer",
-      "password": "123456",
       "departmentName": "กู้ภัย",
       "status": "active",
       "departmentId": "dep_rescue",
@@ -606,7 +605,8 @@
       "employeeCode": "VOL-319",
       "username": "vol319",
       "phoneNumber": "086-091-4586",
-      "createdAt": "2026-11-04T01:31:07.974Z"
+      "createdAt": "2026-11-04T01:31:07.974Z",
+      "passwordHash": "$2b$10$/V3Gzgu6VDJ4147dpS0VrOZoqaLVBASWUu/P.p5Ms2A1uPWb/JBn6"
     },
     {
       "departmentName": "กู้ภัย",
@@ -617,12 +617,12 @@
       "departmentId": "dep_rescue",
       "role": "volunteer",
       "phoneNumber": "082-083-5965",
-      "password": "123456",
       "fullName": "นายอดิศร มหันทะรัต",
       "createdAt": "2026-11-04T01:31:07.974Z",
       "id": "usr_040_vol320",
       "assignedLocationId": "loc_bualuang_hq",
-      "status": "active"
+      "status": "active",
+      "passwordHash": "$2b$10$f/AmjUzAH.lUKbWrkb7Ga.fdNLqjNX60E.XDEkR1goGvDUXu6O6Bu"
     },
     {
       "phoneNumber": "090-330-7413",
@@ -635,10 +635,10 @@
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
       "position": "อาสากู้ชีพ-กู้ภัย 321",
       "role": "volunteer",
-      "password": "123456",
       "status": "active",
       "fullName": "นายกฤษดา ศรีหามล",
-      "employeeCode": "VOL-321"
+      "employeeCode": "VOL-321",
+      "passwordHash": "$2b$10$gFStHdgT4SBK/0S7x9rTKuVs99baAwQ9ZQbWx2jYopsbPpoS2Zx/."
     },
     {
       "departmentName": "กู้ภัย",
@@ -651,10 +651,10 @@
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
       "position": "อาสากู้ชีพ-กู้ภัย 322",
       "departmentId": "dep_rescue",
-      "password": "123456",
       "phoneNumber": "088-654-4529",
       "fullName": "นายสำนาญ แย้มไสว",
-      "id": "usr_042_vol322"
+      "id": "usr_042_vol322",
+      "passwordHash": "$2b$10$S9IE5YTsgAd5ZcMrrBB1veshN0qZG4/LnmcWuK6FTzIZKPzxB5Bsa"
     },
     {
       "assignedLocationId": "loc_bualuang_hq",
@@ -667,10 +667,10 @@
       "position": "อาสากู้ชีพ-กู้ภัย 323",
       "departmentId": "dep_rescue",
       "fullName": "นายชัชวาล วิสุทธิประภา",
-      "password": "123456",
       "createdAt": "2026-11-04T01:31:07.974Z",
       "departmentName": "กู้ภัย",
-      "id": "usr_043_vol323"
+      "id": "usr_043_vol323",
+      "passwordHash": "$2b$10$fQRlo51Tsuz8MyCF99CwuuTODo/soFq/YfCcewlgMjJN4iwOn/WUC"
     },
     {
       "createdAt": "2026-11-04T01:31:07.974Z",
@@ -682,11 +682,11 @@
       "status": "active",
       "fullName": "นายศักดิ์ศรี อินธิสาร",
       "phoneNumber": "090-925-6811",
-      "password": "123456",
       "username": "vol324",
       "employeeCode": "VOL-324",
       "role": "volunteer",
-      "departmentName": "กู้ภัย"
+      "departmentName": "กู้ภัย",
+      "passwordHash": "$2b$10$BfukEuUpckD/EXKNX5dayO6zn/pf.T1vRHSBnwfi7cAQs9SBXh0Hi"
     },
     {
       "role": "volunteer",
@@ -694,7 +694,6 @@
       "username": "vol325",
       "createdAt": "2026-11-04T01:31:07.974Z",
       "status": "active",
-      "password": "123456",
       "departmentName": "กู้ภัย",
       "fullName": "นายอัศวิน แหวนตราพันธ์",
       "departmentId": "dep_rescue",
@@ -702,13 +701,13 @@
       "assignedLocationId": "loc_bualuang_hq",
       "phoneNumber": "083-842-0220",
       "id": "usr_045_vol325",
-      "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)"
+      "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
+      "passwordHash": "$2b$10$QtGZYZN1zOxjIPDevKSQEe9z4f9vb5v7wyh4YKQ18PKESz3sDNajK"
     },
     {
       "departmentName": "กู้ภัย",
       "phoneNumber": "094-026-4730",
       "createdAt": "2026-11-04T01:31:07.974Z",
-      "password": "123456",
       "fullName": "นายวรพล ทรัพย์สอน",
       "departmentId": "dep_rescue",
       "assignedLocationId": "loc_bualuang_hq",
@@ -718,11 +717,11 @@
       "id": "usr_046_vol326",
       "status": "active",
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
-      "employeeCode": "VOL-326"
+      "employeeCode": "VOL-326",
+      "passwordHash": "$2b$10$hJW84wPd6Rv7d1oefyDr..vbT1dNNtJybrqJt67s7mbBRQQoYGSuu"
     },
     {
       "departmentId": "dep_rescue",
-      "password": "123456",
       "fullName": "นายธีระเดช ชูรา",
       "position": "อาสากู้ชีพ-กู้ภัย 327",
       "phoneNumber": "086-547-1636",
@@ -734,14 +733,14 @@
       "id": "usr_047_vol327",
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
       "role": "volunteer",
-      "status": "active"
+      "status": "active",
+      "passwordHash": "$2b$10$ZQgdfjuQPnAy0qTuQttZeetxTK2YbUOMjmxqtoHwpPEUthh8gd4Wm"
     },
     {
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
       "position": "อาสากู้ชีพ-กู้ภัย 328",
       "id": "usr_048_vol328",
       "fullName": "นางพัชรินทร์ เพ็งนารีย์",
-      "password": "123456",
       "phoneNumber": "061-763-3611",
       "status": "active",
       "employeeCode": "VOL-328",
@@ -750,7 +749,8 @@
       "assignedLocationId": "loc_bualuang_hq",
       "departmentId": "dep_rescue",
       "createdAt": "2026-11-04T01:31:07.974Z",
-      "username": "vol328"
+      "username": "vol328",
+      "passwordHash": "$2b$10$7TTcIfAdN/2FlxYxdFyRDelQwqPteGsqGWyomFDBp/QcJRhQHNmyy"
     },
     {
       "departmentName": "กู้ภัย",
@@ -760,18 +760,17 @@
       "employeeCode": "VOL-330",
       "createdAt": "2026-11-04T01:31:07.974Z",
       "fullName": "นายวัชรินทร์ ฉันทนิยมพร",
-      "password": "123456",
       "assignedLocationId": "loc_bualuang_hq",
       "phoneNumber": "083-475-5032",
       "username": "vol330",
       "id": "usr_049_vol330",
       "departmentId": "dep_rescue",
-      "role": "volunteer"
+      "role": "volunteer",
+      "passwordHash": "$2b$10$SUFmtAAjSjtARlp..iNycuJDuNTiS7bWdJxwzqyPeY5PKbDX8DXA6"
     },
     {
       "fullName": "นายธนโชติ พรมสุข",
       "employeeCode": "VOL-331",
-      "password": "123456",
       "position": "อาสากู้ชีพ-กู้ภัย 331",
       "phoneNumber": "092-737-2736",
       "createdAt": "2026-11-04T01:31:07.974Z",
@@ -782,7 +781,8 @@
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
       "assignedLocationId": "loc_bualuang_hq",
       "status": "active",
-      "role": "volunteer"
+      "role": "volunteer",
+      "passwordHash": "$2b$10$zOZ1K8gCb1hv4wFNoCnfeehbuYOQJHqlyW9Hw3VMh443/FnAPGbr2"
     },
     {
       "phoneNumber": "064-543-2726",
@@ -792,13 +792,13 @@
       "createdAt": "2026-11-04T01:31:07.974Z",
       "fullName": "นายสุวรรณภูมิ กะรัตน์",
       "employeeCode": "VOL-332",
-      "password": "123456",
       "assignedLocationId": "loc_bualuang_hq",
       "role": "volunteer",
       "username": "vol332",
       "departmentName": "กู้ภัย",
       "departmentId": "dep_rescue",
-      "id": "usr_051_vol332"
+      "id": "usr_051_vol332",
+      "passwordHash": "$2b$10$rjH2RwYAwKlIr38bBN0v4enJnwYmEzkynTZ.zGxZKd3dpSDMugq7G"
     },
     {
       "createdAt": "2026-11-04T01:31:07.974Z",
@@ -808,13 +808,13 @@
       "id": "usr_052_vol333",
       "phoneNumber": "093-757-0627",
       "departmentName": "กู้ภัย",
-      "password": "123456",
       "fullName": "นายกิติภณ ชื่นชม",
       "assignedLocationId": "loc_bualuang_hq",
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
       "departmentId": "dep_rescue",
       "role": "volunteer",
-      "status": "active"
+      "status": "active",
+      "passwordHash": "$2b$10$TLdGzaIddkE9C3nvLnsiUOB61qYDdg7nvMOjkMY8wID1bjXsTxYNO"
     },
     {
       "role": "volunteer",
@@ -824,13 +824,13 @@
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
       "position": "อาสากู้ชีพ-กู้ภัย 334",
       "assignedLocationId": "loc_bualuang_hq",
-      "password": "123456",
       "fullName": "นายฐิติศักดิ์ มาลาศรี",
       "departmentName": "กู้ภัย",
       "id": "usr_053_vol334",
       "departmentId": "dep_rescue",
       "phoneNumber": "062-568-2289",
-      "createdAt": "2026-11-04T01:31:07.974Z"
+      "createdAt": "2026-11-04T01:31:07.974Z",
+      "passwordHash": "$2b$10$hs68nwxJBB/tmCo8MRFF.u8HTH2tCb17aNW8qIelHzG.hArz1tRWy"
     },
     {
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
@@ -840,13 +840,13 @@
       "createdAt": "2026-11-04T01:31:07.974Z",
       "position": "อาสากู้ชีพ-กู้ภัย 335",
       "fullName": "นายตฤณ ห้วยหงษ์ทอง",
-      "password": "123456",
       "status": "active",
       "employeeCode": "VOL-335",
       "id": "usr_054_vol335",
       "username": "vol335",
       "departmentName": "กู้ภัย",
-      "assignedLocationId": "loc_bualuang_hq"
+      "assignedLocationId": "loc_bualuang_hq",
+      "passwordHash": "$2b$10$arG3OI5B8MY8J8fTLUEeE.Ipzeu3sGS/JhcQ6L4P6O6RPRJfT98Qa"
     },
     {
       "status": "active",
@@ -856,20 +856,19 @@
       "id": "usr_055_vol336",
       "position": "อาสากู้ชีพ-กู้ภัย 336",
       "fullName": "นายสมเจตน์ สำราญสุข",
-      "password": "123456",
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
       "assignedLocationId": "loc_bualuang_hq",
       "phoneNumber": "083-120-6744",
       "username": "vol336",
       "createdAt": "2026-11-04T01:31:07.974Z",
-      "employeeCode": "VOL-336"
+      "employeeCode": "VOL-336",
+      "passwordHash": "$2b$10$dRXAs2LbMZc.X0dIatzxYO1MPOT0C.rpQ854.7xrYRCpH//bWCBmW"
     },
     {
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
       "position": "อาสากู้ชีพ-กู้ภัย 337",
       "id": "usr_056_vol337",
       "fullName": "นายขวัญชัย พลับแดง",
-      "password": "123456",
       "phoneNumber": "098-827-9953",
       "status": "active",
       "employeeCode": "VOL-337",
@@ -878,7 +877,8 @@
       "assignedLocationId": "loc_bualuang_hq",
       "departmentId": "dep_rescue",
       "username": "vol337",
-      "createdAt": "2026-11-04T01:31:07.974Z"
+      "createdAt": "2026-11-04T01:31:07.974Z",
+      "passwordHash": "$2b$10$I/XC7ODsPjP9lA02wHCi1uZ2AlYkivZZTNCzbYGnElJaM5Na64su6"
     },
     {
       "username": "vol338",
@@ -891,10 +891,10 @@
       "status": "active",
       "fullName": "นายจิระ พลูสวน",
       "phoneNumber": "082-407-5827",
-      "password": "123456",
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
       "position": "อาสากู้ชีพ-กู้ภัย 338",
-      "employeeCode": "VOL-338"
+      "employeeCode": "VOL-338",
+      "passwordHash": "$2b$10$3rV.ysVYc5tCOgcwd9A87uuk0vGOK2E9mD/AeMXkhNblz9l0BIXee"
     },
     {
       "status": "active",
@@ -905,29 +905,49 @@
       "username": "admin",
       "position": "เจ้าหน้าที่สังคมสงเคราะห์/ธุรการ",
       "departmentName": "สังคมสงเคราะห์",
-      "password": "admin123",
       "fullName": "นายกริชพิพัฒน์  สลับทอง (Admin)",
       "id": "usr_admin",
       "assignedLocationName": "มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)",
       "employeeCode": "03",
-      "phoneNumber": "094-781-0499"
+      "phoneNumber": "094-781-0499",
+      "passwordHash": "$2b$10$/ZxPxZRxDxFiJW/B9UtJmeHvME.uWsIzGH/Mv5SsWOqb5nRODllqG",
+      "lastLoginAt": "2026-11-29T06:09:44.479Z",
+      "lastLoginIp": "127.0.0.1",
+      "lastLoginDevice": "Chrome • Android 14"
     },
     {
-      "id": "usr_1794793142959_muvd",
-      "username": "persist_verify_temp",
-      "password": "pw_verify_1",
-      "fullName": "ทดสอบ หลังแก้ถาวร",
-      "role": "employee",
-      "departmentId": "dep_general",
-      "departmentName": "ทั่วไป",
-      "position": "Tester",
+      "id": "usr_1795932584813_oa74",
+      "username": "verify_e2e_1795932584638",
+      "passwordDisabled": false,
+      "fullName": "ทดสอบ แก้ไขโปรไฟล์แล้ว",
+      "role": "volunteer",
+      "departmentId": "dep_ems_rescue",
+      "departmentName": "กู้ชีพ-กู้ภัย",
+      "position": "อาสาทดสอบ",
       "assignedLocationId": "",
       "assignedLocationName": "",
-      "phoneNumber": "",
+      "phoneNumber": "089-000-0000",
       "employeeCode": "TEST-999",
       "status": "active",
-      "createdAt": "2026-11-16T01:39:02.959Z",
-      "updatedAt": "2026-11-16T01:39:03.224Z"
+      "startDate": "2026-01-01",
+      "membershipExpiryDate": "2027-12-31",
+      "documents": [
+        {
+          "id": "doc_1795932585381_66e561",
+          "name": "id-card.png",
+          "mimeType": "image/png",
+          "sizeBytes": 89,
+          "dataUrl": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+          "uploadedAt": "2026-11-29T06:09:45.381Z",
+          "category": "id_card"
+        }
+      ],
+      "createdAt": "2026-11-29T06:09:44.642Z",
+      "updatedAt": "2026-11-29T06:09:45.381Z",
+      "passwordHash": "$2b$10$hdkJ8VHSGVyxli0tUHaO6O4NXJEW2YDGfAGw9x0GrbVl/Rr2AS3R6",
+      "lastLoginAt": "2026-11-29T06:09:45.242Z",
+      "lastLoginIp": "127.0.0.1",
+      "lastLoginDevice": "Browser • iPhone (iOS)"
     }
   ],
   "departments": [
@@ -1523,6 +1543,17 @@
   },
   "lineLogs": [
     {
+      "id": "log_1795932585459_b2pwd",
+      "timestamp": "2026-11-29T06:09:45.459Z",
+      "recipientDepartment": "กู้ชีพ-กู้ภัย",
+      "tokenUsed": "โหมดจำลอง (ยังไม่ได้ใส่ Token)",
+      "type": "check_in",
+      "userName": "🟢 บันทึกเวลาเข้างาน (Check-In)",
+      "message": "\n🟢 บันทึกเวลาเข้างาน (Check-In)\n👤 ผู้ลงเวลา: ทดสอบ แก้ไขโปรไฟล์แล้ว (TEST-999)\n🏢 แผนก/กลุ่ม: กู้ชีพ-กู้ภัย\n🏷️ สถานะ: 🤝 อาสาสมัคร\n⏰ เวลา (ประเทศไทย): วันอาทิตย์ที่ 29 พฤศจิกายน 2569 เวลา 13:09:45 น.\n📍 สถานที่: ศูนย์วิทยุบัวหลวง\n🎯 จุดปฏิบัติงาน: มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย) (✅ อยู่ในจุดพิกัด 0 ม.)\n🌐 พิกัด GPS: 13.578107, 100.594069\n📝 หมายเหตุ/ภารกิจ: ออกเหตุฉุกเฉิน 1669\n🗺️ ดูแผนที่: https://www.google.com/maps?q=13.5781067,100.594069",
+      "status": "simulated",
+      "responseDetails": "จำลองสำเร็จ (ใส่ Token ในเมนูตั้งค่า LINE หรือ แผนก เพื่อส่งเข้ากลุ่ม LINE จริง)"
+    },
+    {
       "id": "log_1794793143076_stm9r",
       "timestamp": "2026-11-16T01:39:03.076Z",
       "recipientDepartment": "กู้ภัย",
@@ -1700,12 +1731,15 @@
     }
   ],
   "deletedIds": {
-    "users": {},
+    "users": {
+      "usr_1794793142959_muvd": "2026-11-16T01:39:18.083Z"
+    },
     "departments": {},
     "locations": {},
     "attendance": {
-      "att_1794793143076_69w9": "2026-11-16T01:39:17.773Z"
+      "att_1794793143076_69w9": "2026-11-16T01:39:17.773Z",
+      "att_1795932585458_70vn": "2026-11-29T06:09:45.594Z"
     }
   },
-  "lastSavedAt": "2026-11-16T01:39:17.773Z"
+  "lastSavedAt": "2026-11-29T06:09:45.594Z"
 }

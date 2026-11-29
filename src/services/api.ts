@@ -1,9 +1,28 @@
-import { User, Department, AttendanceRecord, SystemSettings, LineNotificationLog, AuthResponse, WorkLocation } from '../types';
+import {
+  User,
+  UserDocument,
+  Department,
+  AttendanceRecord,
+  SystemSettings,
+  LineNotificationLog,
+  AuthResponse,
+  WorkLocation,
+  AuditLogEntry,
+  BackupSnapshotInfo,
+} from '../types';
 import { getThaiDateTime, setServerTimeOffset } from '../utils/thaiTime';
-import rosterBaseline from '../../data/roster_baseline.json';
+import {
+  getOfflineQueueAsync,
+  addToOfflineQueueAsync,
+  removeManyFromOfflineQueueAsync,
+  clearOfflineQueueAsync,
+  migrateAndPurgeLegacyBrowserCaches,
+  getOfflineQueueCountCached,
+} from '../utils/offlineDb';
 import {
   authenticateWithFirestore,
   verifyUserWithFirestore,
+  getAuthStatsFromFirestore,
   getUsersFromFirestore,
   getUsersWithPasswordsFromFirestore,
   getDepartmentsFromFirestore,
@@ -31,17 +50,186 @@ import {
   markClientQuotaLimited,
 } from './firebase';
 
+export const API_URL: string = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
+
+export function apiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  return `${API_URL}${normalized}`;
+}
+
 const STORAGE_KEYS = {
-  CURRENT_USER: 'smart_attendance_current_user',
-  TOKEN: 'smart_attendance_token',
+  TOKEN: 'token',
+  REFRESH_TOKEN: 'refreshToken',
+  REMEMBER_ME: 'smart_attendance_remember_me',
   REMEMBERED_LOGIN: 'smart_attendance_remembered_login',
-  CACHED_USERS: 'smart_attendance_cached_users',
-  CACHED_DEPARTMENTS: 'smart_attendance_cached_departments',
-  CACHED_LOCATIONS: 'smart_attendance_cached_locations',
-  CACHED_ATTENDANCE: 'smart_attendance_cached_attendance',
-  CACHED_SETTINGS: 'smart_attendance_cached_settings',
-  OFFLINE_QUEUE: 'smart_attendance_offline_queue',
+  CACHED_DEPARTMENTS: 'mem_departments',
+  CACHED_LOCATIONS: 'mem_locations',
+  CACHED_ATTENDANCE: 'mem_attendance',
+  CACHED_SETTINGS: 'mem_settings',
 };
+
+// Runtime-only memory cache (ZERO entity data persisted to localStorage / sessionStorage)
+const memoryEntityCache = new Map<string, any>();
+
+// Purge legacy localStorage/sessionStorage entity keys and migrate offline records into IndexedDB
+void migrateAndPurgeLegacyBrowserCaches();
+
+// Active Session Memory State (supports Remember Me disabled without touching localStorage)
+let memoryToken: string | null = null;
+let memoryRefreshToken: string | null = null;
+let memoryUser: User | null = null;
+let memoryRememberMe = true;
+let sessionExpiredHandler: ((message: string) => void) | null = null;
+let refreshInFlight: Promise<AuthResponse | null> | null = null;
+
+export function setOnSessionExpired(handler: ((message: string) => void) | null) {
+  sessionExpiredHandler = handler;
+}
+
+export function getRememberMePreference(): boolean {
+  if (typeof localStorage === 'undefined') return memoryRememberMe;
+  try {
+    const val = localStorage.getItem(STORAGE_KEYS.REMEMBER_ME);
+    if (val === 'false') return false;
+    if (val === 'true') return true;
+  } catch {}
+  return memoryRememberMe;
+}
+
+export function getAuthToken(): string | null {
+  if (memoryToken) return memoryToken;
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    const saved = localStorage.getItem(STORAGE_KEYS.TOKEN);
+    if (saved) {
+      memoryToken = saved;
+      return saved;
+    }
+  } catch {}
+  return null;
+}
+
+export function getRefreshToken(): string | null {
+  if (memoryRefreshToken) return memoryRefreshToken;
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    const saved = localStorage.getItem(STORAGE_KEYS.REFRESH_TOKEN);
+    if (saved) {
+      memoryRefreshToken = saved;
+      return saved;
+    }
+  } catch {}
+  return null;
+}
+
+export function setAuthTokens(token: string | null, refreshToken?: string | null, rememberMe: boolean = true) {
+  memoryToken = token || null;
+  memoryRefreshToken = refreshToken || null;
+  memoryRememberMe = rememberMe;
+
+  if (typeof localStorage === 'undefined') return;
+  try {
+    void migrateAndPurgeLegacyBrowserCaches();
+    localStorage.setItem(STORAGE_KEYS.REMEMBER_ME, rememberMe ? 'true' : 'false');
+    if (rememberMe && token) {
+      localStorage.setItem(STORAGE_KEYS.TOKEN, token);
+      if (refreshToken) {
+        localStorage.setItem(STORAGE_KEYS.REFRESH_TOKEN, refreshToken);
+      } else {
+        localStorage.removeItem(STORAGE_KEYS.REFRESH_TOKEN);
+      }
+    } else {
+      localStorage.removeItem(STORAGE_KEYS.TOKEN);
+      localStorage.removeItem(STORAGE_KEYS.REFRESH_TOKEN);
+    }
+  } catch {}
+}
+
+export function clearAuthTokens() {
+  memoryToken = null;
+  memoryRefreshToken = null;
+  memoryUser = null;
+  if (typeof localStorage === 'undefined') return;
+  try {
+    void migrateAndPurgeLegacyBrowserCaches();
+    localStorage.removeItem(STORAGE_KEYS.TOKEN);
+    localStorage.removeItem(STORAGE_KEYS.REFRESH_TOKEN);
+  } catch {}
+}
+
+export interface DecodedJwtPayload {
+  sub?: string;
+  username?: string;
+  role?: 'admin' | 'employee' | 'volunteer';
+  type?: 'access' | 'refresh';
+  exp?: number;
+  iat?: number;
+}
+
+export function parseJwtPayload(token: string): DecodedJwtPayload | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const jsonStr = decodeURIComponent(
+      atob(padded)
+        .split('')
+        .map((c) => `%${('00' + c.charCodeAt(0).toString(16)).slice(-2)}`)
+        .join('')
+    );
+    return JSON.parse(jsonStr) as DecodedJwtPayload;
+  } catch {
+    return null;
+  }
+}
+
+export function isTokenExpired(token: string, skewSeconds: number = 15): boolean {
+  if (token.startsWith('fb_token_')) {
+    return false;
+  }
+  const payload = parseJwtPayload(token);
+  if (!payload || typeof payload.exp !== 'number') return false;
+  return Date.now() >= (payload.exp - skewSeconds) * 1000;
+}
+
+function buildOfflineUserFromToken(token: string): User | null {
+  if (!token) return null;
+  if (token.startsWith('fb_token_')) {
+    const parts = token.split('_');
+    const userId = parts.length >= 4 ? parts.slice(2, -1).join('_') : '';
+    if (!userId) return null;
+    return {
+      id: userId,
+      username: userId,
+      fullName: 'ผู้ใช้งาน (ออฟไลน์)',
+      role: 'employee',
+      departmentId: 'dep_general',
+      departmentName: 'ทั่วไป',
+      position: '',
+      phoneNumber: '',
+      employeeCode: '',
+      status: 'active',
+      createdAt: '',
+    };
+  }
+  const payload = parseJwtPayload(token);
+  if (!payload?.sub) return null;
+  return {
+    id: payload.sub,
+    username: payload.username || payload.sub,
+    fullName: payload.username || 'ผู้ใช้งาน',
+    role: payload.role || 'employee',
+    departmentId: 'dep_general',
+    departmentName: 'ทั่วไป',
+    position: '',
+    phoneNumber: '',
+    employeeCode: '',
+    status: 'active',
+    createdAt: '',
+  };
+}
 
 // Check if currently online
 export function isOnline(): boolean {
@@ -56,48 +244,36 @@ export function calculateDistanceMeters(lat1: number, lon1: number, lat2: number
   const Δφ = ((lat2 - lat1) * Math.PI) / 180;
   const Δλ = ((lon2 - lon1) * Math.PI) / 180;
 
-  const a = Math.sin(Δφ / 2) * Math.sin(Δφ / 2) +
-            Math.cos(φ1) * Math.cos(φ2) *
-            Math.sin(Δλ / 2) * Math.sin(Δλ / 2);
+  const a =
+    Math.sin(Δφ / 2) * Math.sin(Δφ / 2) +
+    Math.cos(φ1) * Math.cos(φ2) * Math.sin(Δλ / 2) * Math.sin(Δλ / 2);
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 
   return Math.round(R * c);
 }
 
-// Offline Queue Management
-export function getOfflineQueue(): AttendanceRecord[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEYS.OFFLINE_QUEUE);
-    return raw ? JSON.parse(raw) : [];
-  } catch (e) {
-    return [];
-  }
+// Offline Queue Management backed exclusively by IndexedDB (no localStorage entity storage)
+export function getOfflineQueueCount(): number {
+  return getOfflineQueueCountCached();
 }
 
-export function saveOfflineQueue(queue: AttendanceRecord[]) {
-  try {
-    localStorage.setItem(STORAGE_KEYS.OFFLINE_QUEUE, JSON.stringify(queue));
-  } catch (e) {
-    console.error('Failed to save offline queue', e);
-  }
+export async function getOfflineQueue(): Promise<AttendanceRecord[]> {
+  return getOfflineQueueAsync();
 }
 
-export function addToOfflineQueue(record: AttendanceRecord) {
-  const queue = getOfflineQueue().filter((r) => r.id !== record.id);
-  queue.push(record);
-  saveOfflineQueue(queue);
+export async function addToOfflineQueue(record: AttendanceRecord): Promise<void> {
+  await addToOfflineQueueAsync(record);
 }
 
-export function removeFromOfflineQueue(recordId: string) {
-  const queue = getOfflineQueue();
-  saveOfflineQueue(queue.filter((r) => r.id !== recordId));
+export async function removeFromOfflineQueue(recordId: string): Promise<void> {
+  await removeManyFromOfflineQueueAsync([recordId]);
 }
 
-export function clearOfflineQueue() {
-  localStorage.removeItem(STORAGE_KEYS.OFFLINE_QUEUE);
+export async function clearOfflineQueue(): Promise<void> {
+  await clearOfflineQueueAsync();
 }
 
-// Remembered login helpers for cross-reboot persistence
+// Remembered login username helper (for Login form convenience)
 export function getRememberedUsername(): string {
   try {
     return localStorage.getItem(STORAGE_KEYS.REMEMBERED_LOGIN) || '';
@@ -116,7 +292,7 @@ export function setRememberedUsername(username: string | null) {
   } catch {}
 }
 
-// Get Public App URL (converts internal AI Studio dev URL ais-dev-... to public shared URL ais-pre-... so other devices can access without Google dev authentication)
+// Get Public App URL (converts internal AI Studio dev URL ais-dev-... to public shared URL ais-pre-...)
 export function getPublicAppUrl(): string {
   if (typeof window === 'undefined') return '';
   const origin = window.location.origin;
@@ -126,16 +302,14 @@ export function getPublicAppUrl(): string {
   return origin;
 }
 
-// Resilient cross-browser clipboard copy helper (works in iframes, iOS Safari, Android WebView, LINE browser)
+// Resilient cross-browser clipboard copy helper
 export async function copyTextToClipboard(text: string): Promise<boolean> {
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
       await navigator.clipboard.writeText(text);
       return true;
     }
-  } catch {
-    // Fall back to execCommand below
-  }
+  } catch {}
   if (typeof document !== 'undefined') {
     try {
       const ta = document.createElement('textarea');
@@ -159,7 +333,8 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
 }
 
 export function normalizeIdentifier(val: unknown): string {
-  const cleaned = String(val ?? '')
+  if (val === undefined || val === null) return '';
+  const cleaned = String(val)
     .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '')
     .trim()
     .replace(/^@+/, '');
@@ -171,7 +346,8 @@ export function normalizeIdentifier(val: unknown): string {
 }
 
 export function normalizePassword(val: unknown): string {
-  const cleaned = String(val ?? '')
+  if (val === undefined || val === null) return '';
+  const cleaned = String(val)
     .replace(/[\u200B-\u200D\uFEFF]/g, '')
     .replace(/\u00A0/g, ' ')
     .trim();
@@ -182,62 +358,17 @@ export function normalizePassword(val: unknown): string {
   }
 }
 
-export function getBaselineUsersWithPasswords(): (User & { password?: string })[] {
-  return Array.isArray(rosterBaseline?.users)
-    ? (rosterBaseline.users as (User & { password?: string })[])
-    : [];
-}
-
-// Local cache helpers (resilient against 5MB QuotaExceededError on iOS Safari / Android WebView)
+// Runtime-only memory cache helpers (no entity data written to localStorage/sessionStorage)
 function setCache(key: string, data: any) {
-  try {
-    const serialized = JSON.stringify(data);
-    try {
-      localStorage.setItem(key, serialized);
-    } catch {
-      // Evict heavy cached attendance photos first so auth/queue keys always persist
-      if (key !== STORAGE_KEYS.CACHED_ATTENDANCE) {
-        try {
-          const existingAtt = localStorage.getItem(STORAGE_KEYS.CACHED_ATTENDANCE);
-          if (existingAtt) {
-            const parsed = JSON.parse(existingAtt);
-            if (Array.isArray(parsed)) {
-              const stripped = parsed.slice(0, 15).map((r: any) => ({ ...r, photo: '' }));
-              localStorage.setItem(STORAGE_KEYS.CACHED_ATTENDANCE, JSON.stringify(stripped));
-            } else {
-              localStorage.removeItem(STORAGE_KEYS.CACHED_ATTENDANCE);
-            }
-          }
-          localStorage.setItem(key, serialized);
-          return;
-        } catch {
-          try {
-            localStorage.removeItem(STORAGE_KEYS.CACHED_ATTENDANCE);
-            localStorage.setItem(key, serialized);
-            return;
-          } catch {}
-        }
-      } else if (Array.isArray(data)) {
-        // Store fewer / lightweight attendance items when quota is tight
-        try {
-          const slim = data.slice(0, 12).map((r: any) => ({ ...r, photo: '' }));
-          localStorage.setItem(key, JSON.stringify(slim));
-          return;
-        } catch {}
-      }
-    }
-  } catch (e) {
-    console.warn('Cache save warning:', e);
-  }
+  memoryEntityCache.set(key, data);
 }
 
 function getCache<T>(key: string): T | null {
-  try {
-    const raw = localStorage.getItem(key);
-    return raw ? JSON.parse(raw) : null;
-  } catch (e) {
-    return null;
-  }
+  return (memoryEntityCache.get(key) as T) ?? null;
+}
+
+export function clearRuntimeEntityCache() {
+  memoryEntityCache.clear();
 }
 
 // Cross-tab and multi-window live notification channel
@@ -265,14 +396,33 @@ export function subscribeToLocalMutations(callback: (type: string, payload: any)
   return () => syncChannel?.removeEventListener('message', handler);
 }
 
-// Anti-cache fresh fetch: forces browser to bypass disk/memory cache and always contact the server
-export async function freshFetch(url: string, init?: RequestInit, timeoutMs: number = 15000): Promise<Response> {
-  const separator = url.includes('?') ? '&' : '?';
-  const freshUrl = `${url}${separator}_t=${Date.now()}`;
+class BackendValidationError extends Error {
+  status: number;
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function performFetchWithTimeout(
+  fullUrl: string,
+  init?: RequestInit,
+  timeoutMs: number = 15000,
+  tokenOverride?: string | null
+): Promise<Response> {
+  const separator = fullUrl.includes('?') ? '&' : '?';
+  const freshUrl = `${fullUrl}${separator}_t=${Date.now()}`;
   const headers = new Headers(init?.headers);
   headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
   headers.set('Pragma', 'no-cache');
   headers.set('Expires', '0');
+
+  const activeToken = tokenOverride !== undefined ? tokenOverride : getAuthToken();
+  if (activeToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${activeToken}`);
+  }
 
   const controller = !init?.signal && typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
@@ -287,15 +437,95 @@ export async function freshFetch(url: string, init?: RequestInit, timeoutMs: num
   });
 }
 
-class BackendValidationError extends Error {
-  status: number;
-  constructor(message: string, status: number) {
-    super(message);
-    this.status = status;
-  }
+// Single-flight refresh token exchange
+async function refreshAccessTokenSingleFlight(): Promise<AuthResponse | null> {
+  if (refreshInFlight) return refreshInFlight;
+
+  refreshInFlight = (async () => {
+    const refreshToken = getRefreshToken();
+    if (!refreshToken) return null;
+
+    try {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 12000) : null;
+      const res = await fetch(apiUrl('/api/auth/refresh'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-cache',
+        },
+        body: JSON.stringify({ refreshToken }),
+        signal: controller?.signal,
+      }).finally(() => {
+        if (timer) clearTimeout(timer);
+      });
+
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
+        const data = (await res.json()) as AuthResponse;
+        if (data?.token && data?.user) {
+          const remember = getRememberMePreference();
+          setAuthTokens(data.token, data.refreshToken || refreshToken, remember);
+          memoryUser = data.user;
+          return data;
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  })().finally(() => {
+    refreshInFlight = null;
+  });
+
+  return refreshInFlight;
 }
 
-async function callBackendJson<T>(url: string, init?: RequestInit, defaultErrorMsg = 'ดำเนินการไม่สำเร็จ'): Promise<T> {
+// Anti-cache fresh fetch with automatic JWT Bearer injection & transparent single-flight token refresh
+export async function freshFetch(
+  url: string,
+  init?: RequestInit,
+  timeoutMs: number = 15000
+): Promise<Response> {
+  const fullUrl = apiUrl(url);
+  const res = await performFetchWithTimeout(fullUrl, init, timeoutMs);
+
+  const isAuthEndpoint =
+    fullUrl.includes('/api/login') ||
+    fullUrl.includes('/api/auth/login') ||
+    fullUrl.includes('/api/refresh') ||
+    fullUrl.includes('/api/auth/refresh');
+
+  if (res.status === 401 && !isAuthEndpoint) {
+    const contentType = res.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+      const bodyClone = await res
+        .clone()
+        .json()
+        .catch(() => ({} as any));
+
+      if (getRefreshToken()) {
+        const refreshed = await refreshAccessTokenSingleFlight();
+        if (refreshed?.token) {
+          return performFetchWithTimeout(fullUrl, init, timeoutMs, refreshed.token);
+        }
+      }
+
+      if (bodyClone?.code === 'TOKEN_EXPIRED' || bodyClone?.code === 'UNAUTHORIZED') {
+        clearAuthTokens();
+        sessionExpiredHandler?.('เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่');
+      }
+    }
+  }
+
+  return res;
+}
+
+async function callBackendJson<T>(
+  url: string,
+  init?: RequestInit,
+  defaultErrorMsg = 'ดำเนินการไม่สำเร็จ'
+): Promise<T> {
   let lastErr: any;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -309,7 +539,19 @@ async function callBackendJson<T>(url: string, init?: RequestInit, defaultErrorM
 
       if (isJson && res.status >= 400 && res.status < 500) {
         const err = await res.json().catch(() => ({}));
-        throw new BackendValidationError(err.error || defaultErrorMsg, res.status);
+        if (res.status === 401) {
+          throw new BackendValidationError(
+            err.error || 'เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่',
+            401,
+            err.code || 'TOKEN_EXPIRED'
+          );
+        }
+        throw new BackendValidationError(err.error || defaultErrorMsg, res.status, err.code);
+      }
+
+      // Static hosting SPA fallback returns text/html (200), 404, or 405 for /api/*
+      if (!isJson && (res.status === 200 || res.status === 404 || res.status === 405)) {
+        throw new BackendValidationError('Static hosting fallback', 404, 'STATIC_HOSTING');
       }
 
       lastErr = new Error(`HTTP ${res.status}`);
@@ -335,270 +577,366 @@ async function callBackendJson<T>(url: string, init?: RequestInit, defaultErrorM
 
 // API Methods
 export const api = {
-  // Current user in local session
   getCurrentUser(): User | null {
-    return getCache<User>(STORAGE_KEYS.CURRENT_USER);
+    if (memoryUser) return memoryUser;
+    const token = getAuthToken();
+    if (token && !isTokenExpired(token)) {
+      return buildOfflineUserFromToken(token);
+    }
+    return null;
   },
 
   setCurrentUser(user: User | null) {
-    if (user) {
-      setCache(STORAGE_KEYS.CURRENT_USER, user);
-    } else {
-      localStorage.removeItem(STORAGE_KEYS.CURRENT_USER);
-      localStorage.removeItem(STORAGE_KEYS.TOKEN);
+    memoryUser = user;
+    if (!user) {
+      clearAuthTokens();
     }
   },
 
-  // Cross-device & post-restart verification: Re-validates active user against central database
-  async verifySession(userId: string): Promise<User | null> {
-    if (!isOnline() || !userId) {
-      return this.getCurrentUser();
-    }
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 7000);
-      const res = await fetch('/api/auth/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' },
-        body: JSON.stringify({ userId }),
-        signal: controller.signal,
-      }).finally(() => clearTimeout(timer));
+  async getAuthStatus(): Promise<{ initialized: boolean; userCount: number; deptCount: number }> {
+    if (isOnline()) {
+      try {
+        const res = await freshFetch('/api/auth/status');
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          const data = await res.json();
+          return {
+            initialized: Boolean(data?.initialized),
+            userCount: Number(data?.counts?.users || 0),
+            deptCount: Number(data?.counts?.departments || 0),
+          };
+        }
+      } catch {}
 
-      const contentType = res.headers.get('content-type') || '';
-      if (res.ok && contentType.includes('application/json')) {
-        const data = await res.json();
-        if (data.valid && data.user) {
-          this.setCurrentUser(data.user);
-          return data.user;
-        } else if (data.valid === false) {
-          // Cross-check Firestore before force-logging out (prevents split-brain logout)
-          const fbCheck = await verifyUserWithFirestore(userId);
-          if (fbCheck.checked && fbCheck.valid && fbCheck.user) {
-            this.setCurrentUser(fbCheck.user);
-            return fbCheck.user;
-          }
-          if (fbCheck.checked && !fbCheck.valid) {
-            console.warn('Session no longer valid on central server/Firestore, logging out');
-            this.logout();
-            return null;
-          }
+      try {
+        const fbStats = await getAuthStatsFromFirestore();
+        if (fbStats) {
+          return {
+            initialized: fbStats.userCount > 0,
+            userCount: fbStats.userCount,
+            deptCount: fbStats.deptCount,
+          };
+        }
+      } catch {}
+    }
+    return { initialized: true, userCount: 0, deptCount: 0 };
+  },
+
+  async verifyToken(): Promise<{ valid: boolean; user: User | null; expired?: boolean; sessionTimeoutMs?: number }> {
+    const token = getAuthToken();
+    if (!token) {
+      return { valid: false, user: null };
+    }
+
+    if (!isOnline()) {
+      if (isTokenExpired(token)) {
+        const refreshTok = getRefreshToken();
+        if (!refreshTok || isTokenExpired(refreshTok)) {
+          clearAuthTokens();
+          return { valid: false, user: null, expired: true };
         }
       }
-    } catch (e) {
-      console.warn('Session verification checking Firestore fallback');
-      const fbCheck = await verifyUserWithFirestore(userId);
+      const offlineUser = memoryUser || buildOfflineUserFromToken(token);
+      if (offlineUser) {
+        memoryUser = offlineUser;
+        return { valid: true, user: offlineUser };
+      }
+      return { valid: false, user: null };
+    }
+
+    // Check Cloud Firestore direct session when token is a Firestore session token
+    if (token.startsWith('fb_token_')) {
+      const offlineUser = buildOfflineUserFromToken(token);
+      if (!offlineUser) {
+        clearAuthTokens();
+        return { valid: false, user: null, expired: true };
+      }
+      const fbCheck = await verifyUserWithFirestore(offlineUser.id);
       if (fbCheck.checked && fbCheck.valid && fbCheck.user) {
-        this.setCurrentUser(fbCheck.user);
-        return fbCheck.user;
+        memoryUser = fbCheck.user;
+        return { valid: true, user: fbCheck.user };
       }
       if (fbCheck.checked && !fbCheck.valid) {
-        this.logout();
-        return null;
+        clearAuthTokens();
+        return { valid: false, user: null, expired: true };
       }
+      memoryUser = memoryUser || offlineUser;
+      return { valid: true, user: memoryUser };
     }
-    return this.getCurrentUser();
+
+    try {
+      const res = await freshFetch('/api/auth/me', { method: 'GET' }, 10000);
+      const contentType = res.headers.get('content-type') || '';
+      const isJson = contentType.includes('application/json');
+
+      if (res.ok && isJson) {
+        const data = await res.json();
+        if (data?.valid && data?.user) {
+          memoryUser = data.user;
+          return {
+            valid: true,
+            user: data.user,
+            sessionTimeoutMs: data.sessionTimeoutMs,
+          };
+        }
+      }
+
+      if (isJson && res.status === 401) {
+        clearAuthTokens();
+        return { valid: false, user: null, expired: true };
+      }
+
+      // Static hosting without /api/* fallback
+      if (!isJson || res.status === 404 || res.status === 405) {
+        const fallbackUser = buildOfflineUserFromToken(token);
+        if (fallbackUser) {
+          const fbCheck = await verifyUserWithFirestore(fallbackUser.id);
+          if (fbCheck.checked && fbCheck.valid && fbCheck.user) {
+            memoryUser = fbCheck.user;
+            return { valid: true, user: fbCheck.user };
+          }
+          if (fbCheck.checked && !fbCheck.valid) {
+            clearAuthTokens();
+            return { valid: false, user: null, expired: true };
+          }
+          memoryUser = memoryUser || fallbackUser;
+          return { valid: true, user: memoryUser };
+        }
+      }
+    } catch {
+      const fallbackUser = memoryUser || buildOfflineUserFromToken(token);
+      if (fallbackUser && !isTokenExpired(token)) {
+        memoryUser = fallbackUser;
+        return { valid: true, user: fallbackUser };
+      }
+      if (getRefreshToken()) {
+        const refreshed = await refreshAccessTokenSingleFlight();
+        if (refreshed?.user) {
+          return { valid: true, user: refreshed.user, sessionTimeoutMs: refreshed.sessionTimeoutMs };
+        }
+      }
+      clearAuthTokens();
+      return { valid: false, user: null, expired: true };
+    }
+
+    const fallbackUser = memoryUser || buildOfflineUserFromToken(token);
+    if (fallbackUser && !isTokenExpired(token)) {
+      memoryUser = fallbackUser;
+      return { valid: true, user: fallbackUser };
+    }
+    return { valid: false, user: null };
   },
 
-  // Helper to persist successful auth locally
-  _completeClientLogin(data: AuthResponse): AuthResponse {
-    this.setCurrentUser(data.user);
-    setCache(STORAGE_KEYS.TOKEN, data.token);
+  async verifySession(): Promise<User | null> {
+    const res = await this.verifyToken();
+    return res.valid ? res.user : null;
+  },
 
-    const cachedUsers = getCache<User[]>(STORAGE_KEYS.CACHED_USERS) || [];
-    const idx = cachedUsers.findIndex((u) => u.id === data.user.id);
-    if (idx !== -1) {
-      cachedUsers[idx] = data.user;
-    } else {
-      cachedUsers.push(data.user);
+  async refreshAuthToken(): Promise<AuthResponse | null> {
+    return refreshAccessTokenSingleFlight();
+  },
+
+  _completeClientLogin(data: AuthResponse, rememberMe: boolean): AuthResponse {
+    setAuthTokens(data.token, data.refreshToken || null, rememberMe);
+    memoryUser = data.user;
+    if (rememberMe && data.user?.username) {
+      setRememberedUsername(data.user.username);
     }
-    setCache(STORAGE_KEYS.CACHED_USERS, cachedUsers);
     return data;
   },
 
-  // Auth: Login with remember device option + Cloud Firestore & cross-browser baseline fallback
-  async login(username: string, password: string, rememberDevice: boolean = true): Promise<AuthResponse> {
+  // JWT + bcrypt Login with auto-trim, Remember Me, and Cloud Firestore fallback
+  async login(username: string, password: string, rememberMe: boolean = true): Promise<AuthResponse> {
     const cleanIdentifier = normalizeIdentifier(username);
     const cleanPassword = normalizePassword(password);
+
+    if (import.meta.env.DEV) {
+      console.log('Login Attempt', cleanIdentifier);
+      console.log('API URL', API_URL || '(same-origin)');
+    }
 
     if (!cleanIdentifier || !cleanPassword) {
       throw new Error('กรุณากรอก Username และ Password');
     }
 
-    if (rememberDevice) {
+    if (rememberMe) {
       setRememberedUsername(cleanIdentifier);
     }
 
-    let serverAuthRejectedMsg: string | null = null;
-    let backendReachable = false;
+    if (!isOnline()) {
+      throw new Error('ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ได้');
+    }
 
-    if (isOnline()) {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-          const timer = controller ? setTimeout(() => controller.abort(), 15000) : null;
-          const res = await fetch('/api/auth/login', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' },
-            body: JSON.stringify({ username: cleanIdentifier, password: cleanPassword }),
-            signal: controller?.signal,
-          }).finally(() => {
-            if (timer) clearTimeout(timer);
-          });
+    let backendStaticFallback = false;
 
-          const contentType = res.headers.get('content-type') || '';
-          const isJson = contentType.includes('application/json');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 15000) : null;
+        const res = await fetch(`${API_URL}/api/login`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Cache-Control': 'no-cache',
+          },
+          body: JSON.stringify({ username: cleanIdentifier, password: cleanPassword }),
+          signal: controller?.signal,
+        }).finally(() => {
+          if (timer) clearTimeout(timer);
+        });
 
-          if (res.ok && isJson) {
-            const data: AuthResponse = await res.json();
-            if (data && data.user) {
-              return this._completeClientLogin(data);
-            }
-          }
+        const contentType = res.headers.get('content-type') || '';
+        const isJson = contentType.includes('application/json');
 
-          if (isJson && (res.status === 400 || res.status === 401 || res.status === 403)) {
-            backendReachable = true;
-            const err = await res.json().catch(() => ({}));
-            if (res.status === 403) {
-              throw new Error(err.error || 'บัญชีผู้ใช้นี้ถูกระงับการใช้งาน กรุณาติดต่อผู้ดูแลระบบ');
-            }
-            serverAuthRejectedMsg = err.error || 'ชื่อผู้ใช้งานหรือรหัสผ่านไม่ถูกต้อง';
-            break;
+        if (res.ok && isJson) {
+          const data = (await res.json()) as AuthResponse;
+          if (data?.user && data?.token) {
+            return this._completeClientLogin(data, rememberMe);
           }
-        } catch (err: any) {
-          if (err?.message && err.message.includes('ถูกระงับการใช้งาน')) {
-            throw err;
-          }
-          if (attempt === 0) {
-            await new Promise((r) => setTimeout(r, 300));
-            continue;
-          }
-          console.warn('Backend /api/auth/login unavailable, switching to Cloud Firestore auth:', err?.message);
         }
-      }
 
-      // Express backend already checked both live database.json and Firestore before returning 401/403
-      if (backendReachable && serverAuthRejectedMsg) {
-        throw new Error(serverAuthRejectedMsg);
-      }
+        if (isJson) {
+          const errBody = await res.json().catch(() => ({} as any));
+          const code = String(errBody?.code || '');
+          const serverErr = String(errBody?.error || '');
 
-      // Direct Cloud Firestore Fallback (used when static hosting has no /api/* backend)
+          if (res.status === 400) {
+            throw new Error(serverErr || 'กรุณากรอก Username และ Password');
+          }
+          if (res.status === 401) {
+            if (code === 'USER_NOT_FOUND') {
+              throw new Error('ไม่พบผู้ใช้งาน');
+            }
+            if (code === 'PASSWORD_INVALID') {
+              throw new Error('รหัสผ่านไม่ถูกต้อง');
+            }
+            if (code === 'TOKEN_EXPIRED') {
+              throw new Error('เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่');
+            }
+            throw new Error(serverErr || 'รหัสผ่านไม่ถูกต้อง');
+          }
+          if (res.status === 403) {
+            throw new Error(serverErr || 'บัญชีผู้ใช้นี้ถูกระงับการใช้งาน กรุณาติดต่อผู้ดูแลระบบ');
+          }
+          if (res.status === 429) {
+            throw new Error(serverErr || 'พยายามเข้าสู่ระบบผิดพลาดหลายครั้งเกินไป กรุณารอสักครู่แล้วลองใหม่');
+          }
+          if (res.status >= 500) {
+            if (attempt === 0) {
+              await new Promise((r) => setTimeout(r, 400));
+              continue;
+            }
+            throw new Error('เซิร์ฟเวอร์ขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้ง');
+          }
+        }
+
+        // Non-JSON (e.g. index.html on Vercel static deploy), 404, or 405 -> static hosting fallback
+        if (!isJson || res.status === 404 || res.status === 405) {
+          backendStaticFallback = true;
+          break;
+        }
+      } catch (err: any) {
+        const msg = String(err?.message || '');
+        if (
+          msg === 'ไม่พบผู้ใช้งาน' ||
+          msg === 'รหัสผ่านไม่ถูกต้อง' ||
+          msg === 'เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่' ||
+          msg === 'กรุณากรอก Username และ Password' ||
+          msg.includes('ถูกระงับการใช้งาน') ||
+          msg.includes('ผิดพลาดหลายครั้งเกินไป') ||
+          msg.includes('เซิร์ฟเวอร์ขัดข้องชั่วคราว') ||
+          msg.includes('HTTPS')
+        ) {
+          throw err;
+        }
+
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 350));
+          continue;
+        }
+
+        // Network failure against API server
+        if (API_URL) {
+          throw new Error('ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ได้');
+        }
+        backendStaticFallback = true;
+      }
+    }
+
+    if (backendStaticFallback) {
       try {
         const fbAuth = await authenticateWithFirestore(cleanIdentifier, cleanPassword);
-        return this._completeClientLogin(fbAuth);
+        return this._completeClientLogin(fbAuth, rememberMe);
       } catch (fbErr: any) {
+        const code = String(fbErr?.code || '');
         const msg = String(fbErr?.message || '');
-        const isAuthRejection =
-          msg.includes('ชื่อผู้ใช้งานหรือรหัสผ่านไม่ถูกต้อง') ||
-          msg.includes('ถูกระงับการใช้งาน') ||
-          msg.includes('ไม่พบข้อมูลบัญชีผู้ใช้ในฐานข้อมูล Cloud');
-
-        if (isAuthRejection) {
+        if (code === 'USER_NOT_FOUND' || msg.includes('ไม่พบผู้ใช้งาน')) {
+          throw new Error('ไม่พบผู้ใช้งาน');
+        }
+        if (code === 'PASSWORD_INVALID' || msg.includes('รหัสผ่านไม่ถูกต้อง')) {
+          throw new Error('รหัสผ่านไม่ถูกต้อง');
+        }
+        if (code === 'ACCOUNT_DISABLED' || msg.includes('ถูกระงับการใช้งาน')) {
           throw new Error(msg);
         }
-        console.warn('Firestore direct auth unavailable, checking local cache & baseline roster:', msg);
+        if (code === 'QUOTA_EXCEEDED' || msg.toLowerCase().includes('quota')) {
+          throw new Error(
+            'ฐานข้อมูล Cloud Firestore เกินโควตาการอ่านรายวันชั่วคราว (สามารถใช้งานผ่านเซิร์ฟเวอร์หลัก หรือตั้งค่า VITE_API_URL)'
+          );
+        }
+        throw new Error('ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ได้');
       }
     }
 
-    // Resilient fallback when both backend /api/* and Cloud Firestore are unavailable or quota-limited:
-    // Verify against CACHED_USERS merged with organization baseline roster (strictly verifying password)
-    const lowerId = cleanIdentifier.toLowerCase();
-    const compactId = cleanIdentifier.replace(/\s+/g, '').toLowerCase();
-    const digitsId = cleanIdentifier.replace(/\D/g, '');
-    const baselineUsers = getBaselineUsersWithPasswords();
-    const cachedUsers = getCache<User[]>(STORAGE_KEYS.CACHED_USERS) || [];
-    const currentCached = this.getCurrentUser();
-
-    const poolMap = new Map<string, User & { password?: string }>();
-    baselineUsers.forEach((u) => {
-      if (u && u.id) poolMap.set(u.id, u);
-    });
-    cachedUsers.forEach((u) => {
-      if (u && u.id) {
-        const prev = poolMap.get(u.id);
-        poolMap.set(u.id, prev ? { ...prev, ...u, password: prev.password || u.password } : u);
-      }
-    });
-    if (currentCached && currentCached.id) {
-      const prev = poolMap.get(currentCached.id);
-      poolMap.set(
-        currentCached.id,
-        prev ? { ...prev, ...currentCached, password: prev.password || currentCached.password } : currentCached
-      );
-    }
-
-    const candidatePool = Array.from(poolMap.values());
-    const matched = candidatePool.find((u) => {
-      const uName = normalizeIdentifier(u.username).toLowerCase();
-      const empCode = normalizeIdentifier(u.employeeCode).toLowerCase();
-      const fullCompact = normalizeIdentifier(u.fullName).replace(/\s+/g, '').toLowerCase();
-      const phoneDigits = String(u.phoneNumber || '').replace(/\D/g, '');
-      return (
-        uName === lowerId ||
-        (empCode !== '' && empCode === lowerId) ||
-        (compactId !== '' && fullCompact === compactId) ||
-        (digitsId.length >= 9 && phoneDigits === digitsId)
-      );
-    });
-
-    if (matched) {
-      if (matched.status === 'inactive') {
-        throw new Error('บัญชีผู้ใช้นี้ถูกระงับการใช้งาน กรุณาติดต่อผู้ดูแลระบบ');
-      }
-      const expectedPassword =
-        matched.password !== undefined && matched.password !== null && normalizePassword(matched.password) !== ''
-          ? normalizePassword(matched.password)
-          : matched.username === 'admin'
-          ? 'admin123'
-          : '123456';
-
-      if (expectedPassword !== cleanPassword) {
-        throw new Error('ชื่อผู้ใช้งานหรือรหัสผ่านไม่ถูกต้อง');
-      }
-
-      const { password: _, ...safeMatched } = matched;
-      return this._completeClientLogin({
-        user: safeMatched,
-        token: `${isOnline() ? 'fallback' : 'offline'}_token_${matched.id}_${Date.now()}`,
-      });
-    }
-
-    throw new Error(
-      isOnline()
-        ? 'ชื่อผู้ใช้งานหรือรหัสผ่านไม่ถูกต้อง'
-        : 'ไม่สามารถเข้าสู่ระบบในโหมดออฟไลน์ได้ (ไม่พบบัญชีนี้ในเครื่อง)'
-    );
+    throw new Error('ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ได้');
   },
 
-  logout() {
-    this.setCurrentUser(null);
+  async logout() {
+    const refreshToken = getRefreshToken();
+    const accessToken = getAuthToken();
+    clearAuthTokens();
+    clearRuntimeEntityCache();
+    if (isOnline() && (refreshToken || accessToken)) {
+      try {
+        await fetch(apiUrl('/api/auth/logout'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+          },
+          body: JSON.stringify({ refreshToken }),
+        });
+      } catch {}
+    }
   },
 
-  // Users
+  // Users (Fetched from Server / Cloud Firestore only, never from localStorage)
   async getUsers(): Promise<User[]> {
+    const cur = this.getCurrentUser();
+    if (cur && cur.role !== 'admin') {
+      return [cur];
+    }
     if (isOnline()) {
       try {
-        const res = await freshFetch('/api/users');
-        const contentType = res.headers.get('content-type') || '';
-        if (res.ok && contentType.includes('application/json')) {
-          const users = await res.json();
-          if (Array.isArray(users)) {
-            setCache(STORAGE_KEYS.CACHED_USERS, users);
-            return users;
-          }
+        const users = await callBackendJson<User[]>('/api/users', undefined, 'โหลดรายชื่อผู้ใช้งานไม่สำเร็จ');
+        if (Array.isArray(users)) {
+          return users;
         }
-      } catch (e) {
-        console.warn('Network error loading /api/users, checking Firestore');
+      } catch (err) {
+        if (err instanceof BackendValidationError && err.status === 401) {
+          throw err;
+        }
+        console.warn('Network/static error loading /api/users, checking Firestore');
       }
 
-      const fbUsers = await getUsersFromFirestore();
-      if (fbUsers && fbUsers.length > 0) {
-        setCache(STORAGE_KEYS.CACHED_USERS, fbUsers);
-        return fbUsers;
+      if (cur?.role === 'admin') {
+        const fbUsers = await getUsersFromFirestore();
+        if (fbUsers && fbUsers.length > 0) {
+          return fbUsers;
+        }
       }
     }
-    const cached = getCache<User[]>(STORAGE_KEYS.CACHED_USERS);
-    if (cached && cached.length > 0) return cached;
-    return getBaselineUsersWithPasswords().map(({ password: _, ...safe }) => safe);
+    return cur ? [cur] : [];
   },
 
   async createUser(userData: Partial<User> & { password?: string }): Promise<User> {
@@ -621,11 +959,6 @@ export const api = {
       createdUser = await saveUserToFirestore(userData);
     }
 
-    const cachedUsers = getCache<User[]>(STORAGE_KEYS.CACHED_USERS) || [];
-    if (!cachedUsers.some((u) => u.id === createdUser.id)) {
-      cachedUsers.push(createdUser);
-      setCache(STORAGE_KEYS.CACHED_USERS, cachedUsers);
-    }
     notifyLocalMutation('users_updated', createdUser);
     return createdUser;
   },
@@ -650,16 +983,6 @@ export const api = {
       updatedUser = await saveUserToFirestore({ ...userData, id });
     }
 
-    // Immediately update local cache so other components or tabs get the updated user
-    const cachedUsers = getCache<User[]>(STORAGE_KEYS.CACHED_USERS) || [];
-    const idx = cachedUsers.findIndex((u) => u.id === id);
-    if (idx !== -1) {
-      cachedUsers[idx] = { ...cachedUsers[idx], ...updatedUser };
-    } else {
-      cachedUsers.push(updatedUser);
-    }
-    setCache(STORAGE_KEYS.CACHED_USERS, cachedUsers);
-
     const cachedAttendance = getCache<AttendanceRecord[]>(STORAGE_KEYS.CACHED_ATTENDANCE);
     if (Array.isArray(cachedAttendance) && cachedAttendance.length > 0) {
       let touched = false;
@@ -681,9 +1004,8 @@ export const api = {
       }
     }
 
-    const cur = this.getCurrentUser();
-    if (cur && cur.id === id) {
-      this.setCurrentUser({ ...cur, ...updatedUser });
+    if (memoryUser && memoryUser.id === id) {
+      memoryUser = { ...memoryUser, ...updatedUser };
     }
 
     notifyLocalMutation('users_updated', updatedUser);
@@ -692,24 +1014,19 @@ export const api = {
 
   async deleteUser(id: string): Promise<void> {
     try {
-      await callBackendJson(
-        `/api/users/${id}`,
-        { method: 'DELETE' },
-        'ลบผู้ใช้งานไม่สำเร็จ'
-      );
+      await callBackendJson(`/api/users/${id}`, { method: 'DELETE' }, 'ลบผู้ใช้งานไม่สำเร็จ');
     } catch (err) {
       if (err instanceof BackendValidationError && err.status !== 404) {
         throw new Error(err.message);
       }
       await deleteUserFromFirestore(id);
     }
-
-    const cachedUsers = getCache<User[]>(STORAGE_KEYS.CACHED_USERS) || [];
-    setCache(STORAGE_KEYS.CACHED_USERS, cachedUsers.filter((u) => u.id !== id));
     notifyLocalMutation('users_updated', { deletedId: id });
   },
 
-  async batchImportUsers(users: (Partial<User> & { password?: string })[]): Promise<{ importedCount: number; updatedCount: number; message: string; totalUsers: number }> {
+  async batchImportUsers(
+    users: (Partial<User> & { password?: string })[]
+  ): Promise<{ importedCount: number; updatedCount: number; message: string; totalUsers: number }> {
     let result: { importedCount: number; updatedCount: number; message: string; totalUsers: number };
     try {
       result = await callBackendJson(
@@ -735,13 +1052,19 @@ export const api = {
   async getUsersWithPasswords(): Promise<(User & { password?: string })[]> {
     if (isOnline()) {
       try {
-        const res = await freshFetch('/api/admin/users-with-passwords');
-        const contentType = res.headers.get('content-type') || '';
-        if (res.ok && contentType.includes('application/json')) {
-          return await res.json();
+        const users = await callBackendJson<User[]>(
+          '/api/admin/users-with-passwords',
+          undefined,
+          'โหลดข้อมูลผู้ใช้งานไม่สำเร็จ'
+        );
+        if (Array.isArray(users)) {
+          return users;
         }
-      } catch (e) {
-        console.warn('Failed to fetch users with passwords from API, checking Firestore');
+      } catch (err) {
+        if (err instanceof BackendValidationError && err.status === 401) {
+          throw err;
+        }
+        console.warn('Failed to fetch safe admin users list from API, checking Firestore');
       }
 
       const fbUsers = await getUsersWithPasswordsFromFirestore();
@@ -749,14 +1072,7 @@ export const api = {
         return fbUsers;
       }
     }
-    const baseline = getBaselineUsersWithPasswords();
-    const cached = await this.getUsers();
-    if (cached.length === 0) return baseline;
-    const baselineMap = new Map(baseline.map((b) => [b.id, b]));
-    return cached.map((u) => ({
-      ...u,
-      password: (u as any).password || baselineMap.get(u.id)?.password,
-    }));
+    return this.getUsers();
   },
 
   async resetUserPassword(id: string, newPassword: string): Promise<void> {
@@ -780,10 +1096,130 @@ export const api = {
     notifyLocalMutation('users_updated', { resetPasswordId: id });
   },
 
+  async removeUserPassword(id: string): Promise<User> {
+    const data = await callBackendJson<{ user: User }>(
+      `/api/users/${id}/remove-password`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      },
+      'ลบรหัสผ่านไม่สำเร็จ'
+    );
+    notifyLocalMutation('users_updated', { removedPasswordId: id });
+    return data.user;
+  },
+
+  async updateMyProfile(payload: {
+    fullName?: string;
+    phoneNumber?: string;
+    position?: string;
+    currentPassword?: string;
+    newPassword?: string;
+  }): Promise<User> {
+    const data = await callBackendJson<{ user: User }>(
+      '/api/profile/me',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      'บันทึกข้อมูลส่วนตัวไม่สำเร็จ'
+    );
+    if (data?.user) {
+      memoryUser = data.user;
+      notifyLocalMutation('users_updated', data.user);
+    }
+    return data.user;
+  },
+
+  async uploadMyDocument(docPayload: {
+    name: string;
+    mimeType: string;
+    dataUrl: string;
+    category?: UserDocument['category'];
+  }): Promise<{ document: UserDocument; user: User }> {
+    const data = await callBackendJson<{ document: UserDocument; user: User }>(
+      '/api/profile/documents',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(docPayload),
+      },
+      'อัปโหลดเอกสารไม่สำเร็จ'
+    );
+    if (data?.user) {
+      memoryUser = data.user;
+      notifyLocalMutation('users_updated', data.user);
+    }
+    return data;
+  },
+
+  async deleteMyDocument(docId: string): Promise<User> {
+    const data = await callBackendJson<{ user: User }>(
+      `/api/profile/documents/${encodeURIComponent(docId)}`,
+      { method: 'DELETE' },
+      'ลบเอกสารไม่สำเร็จ'
+    );
+    if (data?.user) {
+      memoryUser = data.user;
+      notifyLocalMutation('users_updated', data.user);
+    }
+    return data.user;
+  },
+
+  async deleteUserDocument(userId: string, docId: string): Promise<User> {
+    const data = await callBackendJson<{ user: User }>(
+      `/api/users/${encodeURIComponent(userId)}/documents/${encodeURIComponent(docId)}`,
+      { method: 'DELETE' },
+      'ลบเอกสารผู้ใช้ไม่สำเร็จ'
+    );
+    notifyLocalMutation('users_updated', data.user);
+    return data.user;
+  },
+
+  async getAuditLogs(filters?: {
+    action?: string;
+    search?: string;
+    startDate?: string;
+    endDate?: string;
+    limit?: number;
+  }): Promise<AuditLogEntry[]> {
+    if (!isOnline()) return [];
+    try {
+      const qs = new URLSearchParams();
+      if (filters?.action && filters.action !== 'all') qs.set('action', filters.action);
+      if (filters?.search) qs.set('search', filters.search);
+      if (filters?.startDate) qs.set('startDate', filters.startDate);
+      if (filters?.endDate) qs.set('endDate', filters.endDate);
+      if (filters?.limit) qs.set('limit', String(filters.limit));
+      const queryStr = qs.toString();
+      const logs = await callBackendJson<AuditLogEntry[]>(
+        queryStr ? `/api/audit-logs?${queryStr}` : '/api/audit-logs',
+        undefined,
+        'โหลด Audit Logs ไม่สำเร็จ'
+      );
+      return Array.isArray(logs) ? logs : [];
+    } catch {
+      return [];
+    }
+  },
+
+  async logExportAudit(format: string, recordCount: number, filterSummary?: string): Promise<void> {
+    if (!isOnline()) return;
+    try {
+      await freshFetch('/api/audit-logs/export', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ format, recordCount, filterSummary }),
+      });
+    } catch {}
+  },
+
   async getHealth(): Promise<{ usersCount: number; attendanceCount: number; departmentsCount: number; locationsCount: number }> {
     try {
       const res = await freshFetch('/api/health');
-      if (res.ok) {
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
         return await res.json();
       }
     } catch (e) {
@@ -796,16 +1232,19 @@ export const api = {
   async getDepartments(): Promise<Department[]> {
     if (isOnline()) {
       try {
-        const res = await freshFetch('/api/departments');
-        const contentType = res.headers.get('content-type') || '';
-        if (res.ok && contentType.includes('application/json')) {
-          const departments = await res.json();
-          if (Array.isArray(departments)) {
-            setCache(STORAGE_KEYS.CACHED_DEPARTMENTS, departments);
-            return departments;
-          }
+        const departments = await callBackendJson<Department[]>(
+          '/api/departments',
+          undefined,
+          'โหลดข้อมูลแผนกไม่สำเร็จ'
+        );
+        if (Array.isArray(departments)) {
+          setCache(STORAGE_KEYS.CACHED_DEPARTMENTS, departments);
+          return departments;
         }
-      } catch (e) {
+      } catch (err) {
+        if (err instanceof BackendValidationError && err.status === 401) {
+          throw err;
+        }
         console.warn('Network error, checking Firestore departments');
       }
 
@@ -815,9 +1254,7 @@ export const api = {
         return fbDepts;
       }
     }
-    const cached = getCache<Department[]>(STORAGE_KEYS.CACHED_DEPARTMENTS);
-    if (cached && cached.length > 0) return cached;
-    return Array.isArray(rosterBaseline?.departments) ? (rosterBaseline.departments as Department[]) : [];
+    return getCache<Department[]>(STORAGE_KEYS.CACHED_DEPARTMENTS) || [];
   },
 
   async saveDepartment(department: Partial<Department>): Promise<Department> {
@@ -855,11 +1292,7 @@ export const api = {
 
   async deleteDepartment(id: string): Promise<void> {
     try {
-      await callBackendJson(
-        `/api/departments/${id}`,
-        { method: 'DELETE' },
-        'ลบแผนกไม่สำเร็จ'
-      );
+      await callBackendJson(`/api/departments/${id}`, { method: 'DELETE' }, 'ลบแผนกไม่สำเร็จ');
     } catch (err) {
       if (err instanceof BackendValidationError && err.status !== 404) {
         throw new Error(err.message);
@@ -872,20 +1305,23 @@ export const api = {
     notifyLocalMutation('departments_updated', { deletedId: id });
   },
 
-  // Work Locations (Admin กำหนดตำแหน่งได้เอง)
+  // Work Locations
   async getLocations(): Promise<WorkLocation[]> {
     if (isOnline()) {
       try {
-        const res = await freshFetch('/api/locations');
-        const contentType = res.headers.get('content-type') || '';
-        if (res.ok && contentType.includes('application/json')) {
-          const locations = await res.json();
-          if (Array.isArray(locations)) {
-            setCache(STORAGE_KEYS.CACHED_LOCATIONS, locations);
-            return locations;
-          }
+        const locations = await callBackendJson<WorkLocation[]>(
+          '/api/locations',
+          undefined,
+          'โหลดจุดปฏิบัติงานไม่สำเร็จ'
+        );
+        if (Array.isArray(locations)) {
+          setCache(STORAGE_KEYS.CACHED_LOCATIONS, locations);
+          return locations;
         }
-      } catch (e) {
+      } catch (err) {
+        if (err instanceof BackendValidationError && err.status === 401) {
+          throw err;
+        }
         console.warn('Network error, checking Firestore locations');
       }
 
@@ -895,9 +1331,7 @@ export const api = {
         return fbLocs;
       }
     }
-    const cached = getCache<WorkLocation[]>(STORAGE_KEYS.CACHED_LOCATIONS);
-    if (cached && cached.length > 0) return cached;
-    return Array.isArray(rosterBaseline?.locations) ? (rosterBaseline.locations as WorkLocation[]) : [];
+    return getCache<WorkLocation[]>(STORAGE_KEYS.CACHED_LOCATIONS) || [];
   },
 
   async saveLocation(location: Partial<WorkLocation>): Promise<WorkLocation> {
@@ -935,11 +1369,7 @@ export const api = {
 
   async deleteLocation(id: string): Promise<void> {
     try {
-      await callBackendJson(
-        `/api/locations/${id}`,
-        { method: 'DELETE' },
-        'ลบจุดปฏิบัติงานไม่สำเร็จ'
-      );
+      await callBackendJson(`/api/locations/${id}`, { method: 'DELETE' }, 'ลบจุดปฏิบัติงานไม่สำเร็จ');
     } catch (err) {
       if (err instanceof BackendValidationError && err.status !== 404) {
         throw new Error(err.message);
@@ -971,32 +1401,33 @@ export const api = {
         if (params?.startDate) query.append('startDate', params.startDate);
         if (params?.endDate) query.append('endDate', params.endDate);
 
-        const res = await freshFetch(`/api/attendance?${query.toString()}`);
-        const contentType = res.headers.get('content-type') || '';
-        if (res.ok && contentType.includes('application/json')) {
-          const records: AttendanceRecord[] = await res.json();
+        const records = await callBackendJson<AttendanceRecord[]>(
+          `/api/attendance?${query.toString()}`,
+          undefined,
+          'โหลดบันทึกเวลาไม่สำเร็จ'
+        );
+        if (Array.isArray(records)) {
           setCache(STORAGE_KEYS.CACHED_ATTENDANCE, records);
-
-          const offlineQueue = getOfflineQueue();
-          if (offlineQueue.length > 0) {
-            return [...offlineQueue, ...records];
-          }
-          return records;
+          const offlineQueue = await getOfflineQueue();
+          return offlineQueue.length > 0 ? [...offlineQueue, ...records] : records;
         }
-      } catch (e) {
+      } catch (err) {
+        if (err instanceof BackendValidationError && err.status === 401) {
+          throw err;
+        }
         console.warn('Attendance API load error, checking Cloud Firestore');
       }
 
       const fbRecords = await getAttendanceFromFirestore(params);
       if (fbRecords !== null) {
         setCache(STORAGE_KEYS.CACHED_ATTENDANCE, fbRecords);
-        const offlineQueue = getOfflineQueue();
+        const offlineQueue = await getOfflineQueue();
         return offlineQueue.length > 0 ? [...offlineQueue, ...fbRecords] : fbRecords;
       }
     }
 
     const cached = getCache<AttendanceRecord[]>(STORAGE_KEYS.CACHED_ATTENDANCE) || [];
-    const offlineQueue = getOfflineQueue();
+    const offlineQueue = await getOfflineQueue();
     return [...offlineQueue, ...cached];
   },
 
@@ -1008,23 +1439,23 @@ export const api = {
     longitude: number;
     accuracy?: number;
     locationName: string;
+    address?: string;
     workLocationId?: string;
     note?: string;
     customTimestamp?: string;
   }): Promise<{ record: AttendanceRecord; offline: boolean; message: string }> {
     const user = this.getCurrentUser();
-    const cachedUsers = getCache<User[]>(STORAGE_KEYS.CACHED_USERS) || [];
-    const targetUser = cachedUsers.find((u) => u.id === payload.userId) || (user?.id === payload.userId ? user : null);
+    const targetUser = user?.id === payload.userId ? user : null;
 
     const safePhoto = await ensureFirestoreSafePhoto(payload.photo);
-    const normalizedPayload = { ...payload, photo: safePhoto };
+    const clientRecordId = `att_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const normalizedPayload = { ...payload, photo: safePhoto, clientRecordId };
 
     const now = payload.customTimestamp ? new Date(payload.customTimestamp) : new Date();
     const thai = getThaiDateTime(now);
     const dateStr = thai.dateStr;
     const timeStr = thai.timeStr;
 
-    // Detect user OS
     let deviceOs: 'ios' | 'android' | 'desktop' | 'unknown' = 'unknown';
     if (typeof navigator !== 'undefined') {
       if (/iPhone|iPad|iPod/i.test(navigator.userAgent)) {
@@ -1090,14 +1521,19 @@ export const api = {
             return {
               record: data.record,
               offline: false,
-              message: 'บันทึกเวลาเข้าสู่ระบบ Smart Time Attendance (https://smart-sime14.vercel.app/) สำเร็จทันที',
+              message: 'บันทึกเวลาเข้าสู่ระบบ Smart Time Attendance สำเร็จทันที',
             };
           }
-        } else if (isJson && res.status === 400) {
+        } else if (isJson && res.status === 401) {
+          throw new Error('เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่');
+        } else if (isJson && res.status >= 400 && res.status < 500) {
           const err = await res.json().catch(() => ({}));
           validationErrorMsg = err.error || 'ข้อมูลไม่ครบถ้วน';
         }
-      } catch (e) {
+      } catch (e: any) {
+        if (String(e?.message || '').includes('เซสชั่นหมดอายุ')) {
+          throw e;
+        }
         console.warn('Backend /api/attendance unavailable, writing directly to Cloud Firestore');
       }
 
@@ -1105,7 +1541,6 @@ export const api = {
         throw new Error(validationErrorMsg);
       }
 
-      // Direct Cloud Firestore Write (primary path on static Vercel host & fallback when /api/* unavailable)
       try {
         const fbRecord = await createAttendanceInFirestore(normalizedPayload);
         prependToCache(fbRecord);
@@ -1113,20 +1548,20 @@ export const api = {
         return {
           record: fbRecord,
           offline: false,
-          message: 'บันทึกเวลาเข้าสู่ระบบ Cloud Smart Time Attendance (https://smart-sime14.vercel.app/) สำเร็จทันที',
+          message: 'บันทึกเวลาเข้าสู่ระบบ Cloud Smart Time Attendance สำเร็จทันที',
         };
       } catch (fbErr: any) {
         const msg = String(fbErr?.message || '');
         if (msg.includes('ไม่พบผู้ใช้งานนี้ในระบบ')) {
           throw new Error(msg);
         }
-        console.warn('Direct Cloud Firestore write failed, storing offline queue:', msg);
+        console.warn('Direct Cloud Firestore write failed, storing to IndexedDB offline queue:', msg);
       }
     }
 
-    // Save offline ONLY when truly disconnected from both backend & Cloud Firestore
     const tempRecord: AttendanceRecord = {
-      id: `att_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      id: clientRecordId,
+      clientRecordId,
       userId: payload.userId,
       userName: targetUser?.fullName || user?.fullName || 'ผู้ใช้งาน',
       userRole: targetUser?.role || user?.role || 'employee',
@@ -1141,6 +1576,7 @@ export const api = {
       longitude: payload.longitude,
       accuracy: payload.accuracy,
       locationName: payload.locationName,
+      address: payload.address,
       workLocationId: payload.workLocationId,
       deviceOs,
       note: payload.note,
@@ -1148,18 +1584,18 @@ export const api = {
       lineNotificationStatus: 'simulated',
     };
 
-    addToOfflineQueue(tempRecord);
+    await addToOfflineQueue(tempRecord);
     notifyLocalMutation('attendance_updated', tempRecord);
 
     return {
       record: tempRecord,
       offline: true,
-      message: 'บันทึกเวลาแบบออฟไลน์สำเร็จ (ข้อมูลถูกเก็บในอุปกรณ์ จะซิงค์เข้าสู่ระบบทันทีเมื่อต่อเน็ต)',
+      message: 'บันทึกเวลาลงใน IndexedDB ออฟไลน์สำเร็จ (จะซิงค์เข้าฐานข้อมูลกลางอัตโนมัติเมื่อออนไลน์)',
     };
   },
 
   async syncOfflineData(): Promise<{ syncedCount: number; message: string }> {
-    const queue = getOfflineQueue();
+    const queue = await getOfflineQueue();
     if (queue.length === 0) {
       return { syncedCount: 0, message: 'ไม่มีข้อมูลค้างซิงค์' };
     }
@@ -1197,12 +1633,21 @@ export const api = {
           }
         }
         handledViaBackend = true;
+      } else if (isJson && res.status === 401) {
+        throw new Error('เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่');
       } else if (isJson && res.status === 400) {
         const err = await res.json().catch(() => ({}));
         throw new Error(err.error || 'ซิงค์ข้อมูลไม่สำเร็จ');
       }
     } catch (e: any) {
-      if (e?.message && !e.message.includes('HTTP') && !e.message.includes('fetch') && !e.message.includes('Network') && e.message !== 'ซิงค์ข้อมูลไม่สำเร็จ') {
+      if (
+        e?.message &&
+        (e.message.includes('เซสชั่นหมดอายุ') ||
+          (!e.message.includes('HTTP') &&
+            !e.message.includes('fetch') &&
+            !e.message.includes('Network') &&
+            e.message !== 'ซิงค์ข้อมูลไม่สำเร็จ'))
+      ) {
         throw e;
       }
       console.warn('Backend /api/attendance/sync unavailable, syncing directly to Cloud Firestore');
@@ -1214,7 +1659,6 @@ export const api = {
       syncedCount = syncedRecords.length;
     }
 
-    // Merge synced records into CACHED_ATTENDANCE before evicting offline queue so UI never loses them
     if (syncedRecords.length > 0) {
       const existingAtt = getCache<AttendanceRecord[]>(STORAGE_KEYS.CACHED_ATTENDANCE) || [];
       const mergedMap = new Map<string, AttendanceRecord>();
@@ -1227,11 +1671,7 @@ export const api = {
       setCache(STORAGE_KEYS.CACHED_ATTENDANCE, Array.from(mergedMap.values()));
     }
 
-    // Safely remove only the synced items from the offline queue to prevent losing new entries
-    const syncedIds = new Set(queue.map((r) => r.id));
-    const currentQueue = getOfflineQueue();
-    const remaining = currentQueue.filter((item) => !syncedIds.has(item.id));
-    saveOfflineQueue(remaining);
+    await removeManyFromOfflineQueueAsync(queue.map((r) => r.id));
 
     notifyLocalMutation('attendance_updated');
     return {
@@ -1241,15 +1681,11 @@ export const api = {
   },
 
   async deleteAttendance(id: string): Promise<void> {
-    const queue = getOfflineQueue();
+    const queue = await getOfflineQueue();
     const inQueue = queue.some((r) => r.id === id);
 
     try {
-      await callBackendJson(
-        `/api/attendance/${id}`,
-        { method: 'DELETE' },
-        'ลบรายการไม่สำเร็จ'
-      );
+      await callBackendJson(`/api/attendance/${id}`, { method: 'DELETE' }, 'ลบรายการไม่สำเร็จ');
     } catch (err) {
       if (err instanceof BackendValidationError && err.status === 404 && inQueue) {
         // Offline-queued record deleted locally before upload
@@ -1260,22 +1696,20 @@ export const api = {
       }
     }
 
-    // Evict from local cache and queue
     const cached = getCache<AttendanceRecord[]>(STORAGE_KEYS.CACHED_ATTENDANCE) || [];
     setCache(STORAGE_KEYS.CACHED_ATTENDANCE, cached.filter((r) => r.id !== id));
-    removeFromOfflineQueue(id);
+    await removeFromOfflineQueue(id);
     notifyLocalMutation('attendance_updated', { deletedId: id });
   },
 
   async updateAttendance(id: string, updates: Partial<AttendanceRecord>): Promise<AttendanceRecord> {
-    const queue = getOfflineQueue();
+    const queue = await getOfflineQueue();
     const queueIdx = queue.findIndex((r) => r.id === id);
     let updatedRecord: AttendanceRecord | null = null;
 
     if (queueIdx !== -1 && !isOnline()) {
       updatedRecord = { ...queue[queueIdx], ...updates };
-      queue[queueIdx] = updatedRecord;
-      saveOfflineQueue(queue);
+      await addToOfflineQueue(updatedRecord);
       notifyLocalMutation('attendance_updated', updatedRecord);
       return updatedRecord;
     }
@@ -1294,8 +1728,7 @@ export const api = {
     } catch (err) {
       if (queueIdx !== -1 && (!(err instanceof BackendValidationError) || err.status === 404)) {
         updatedRecord = { ...queue[queueIdx], ...updates };
-        queue[queueIdx] = updatedRecord;
-        saveOfflineQueue(queue);
+        await addToOfflineQueue(updatedRecord);
         notifyLocalMutation('attendance_updated', updatedRecord);
         return updatedRecord;
       }
@@ -1306,8 +1739,7 @@ export const api = {
     }
 
     if (queueIdx !== -1 && updatedRecord) {
-      queue[queueIdx] = { ...queue[queueIdx], ...updatedRecord };
-      saveOfflineQueue(queue);
+      await addToOfflineQueue({ ...queue[queueIdx], ...updatedRecord });
     }
 
     const cached = getCache<AttendanceRecord[]>(STORAGE_KEYS.CACHED_ATTENDANCE) || [];
@@ -1361,58 +1793,58 @@ export const api = {
     totalRecords: number;
     timestamp: string;
   }> {
-    const res = await freshFetch('/api/attendance/backup-snapshot', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'สร้างจุดสำรองข้อมูลไม่สำเร็จ');
-    }
-    return await res.json();
+    return callBackendJson(
+      '/api/attendance/backup-snapshot',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      },
+      'สร้างจุดสำรองข้อมูลไม่สำเร็จ'
+    );
   },
 
   async restoreAttendance(records: AttendanceRecord[]): Promise<{ message: string; restoredCount: number; totalCount: number }> {
-    const res = await freshFetch('/api/attendance/restore', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ records }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'กู้คืนข้อมูลไม่สำเร็จ');
-    }
+    const data = await callBackendJson<{ message: string; restoredCount: number; totalCount: number }>(
+      '/api/attendance/restore',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ records }),
+      },
+      'กู้คืนข้อมูลไม่สำเร็จ'
+    );
     notifyLocalMutation('attendance_updated');
-    return await res.json();
+    return data;
   },
 
   async clearAllAttendance(confirmation: string): Promise<{ message: string; clearedCount: number }> {
-    const res = await freshFetch('/api/attendance/all', {
-      method: 'DELETE',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ confirmation }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'ลบประวัติทั้งหมดไม่สำเร็จ');
-    }
+    const data = await callBackendJson<{ message: string; clearedCount: number }>(
+      '/api/attendance/all',
+      {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirmation }),
+      },
+      'ลบประวัติทั้งหมดไม่สำเร็จ'
+    );
     setCache(STORAGE_KEYS.CACHED_ATTENDANCE, []);
     notifyLocalMutation('attendance_updated');
-    return await res.json();
+    return data;
   },
 
   // Settings
   async getSettings(): Promise<SystemSettings> {
     if (isOnline()) {
       try {
-        const res = await freshFetch('/api/settings');
-        const contentType = res.headers.get('content-type') || '';
-        if (res.ok && contentType.includes('application/json')) {
-          const settings = await res.json();
+        const settings = await callBackendJson<SystemSettings>('/api/settings', undefined, 'โหลดการตั้งค่าไม่สำเร็จ');
+        if (settings) {
           setCache(STORAGE_KEYS.CACHED_SETTINGS, settings);
           return settings;
         }
-      } catch (e) {
+      } catch (err) {
+        if (err instanceof BackendValidationError && err.status === 401) {
+          throw err;
+        }
         console.warn('Network error loading settings');
       }
 
@@ -1462,34 +1894,42 @@ export const api = {
   },
 
   // LINE Test & Logs
-  async testLineNotification(departmentId?: string, customMessage?: string) {
-    const res = await freshFetch('/api/line/test', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ departmentId, customMessage }),
-    });
-    return res.json();
+  async testLineNotification(
+    departmentId?: string,
+    customMessage?: string
+  ): Promise<{ success: boolean; simulated: boolean; details: string; departmentName: string }> {
+    return callBackendJson<{ success: boolean; simulated: boolean; details: string; departmentName: string }>(
+      '/api/line/test',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ departmentId, customMessage }),
+      },
+      'ทดสอบส่ง LINE Notify ไม่สำเร็จ'
+    );
   },
 
   async getLineLogs(): Promise<LineNotificationLog[]> {
-    const res = await freshFetch('/api/line/logs');
-    if (!res.ok) return [];
-    return res.json();
+    try {
+      const logs = await callBackendJson<LineNotificationLog[]>('/api/line/logs', undefined, 'โหลด LINE logs ไม่สำเร็จ');
+      return Array.isArray(logs) ? logs : [];
+    } catch {
+      return [];
+    }
   },
 
   async syncServerTime(): Promise<void> {
     if (isOnline()) {
       try {
         const res = await freshFetch('/api/time');
-        if (res.ok) {
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
           const data = await res.json();
           if (data.serverTime) {
             setServerTimeOffset(data.serverTime);
           }
         }
-      } catch (e) {
-        // Fallback to local time if network unavailable
-      }
+      } catch {}
     }
   },
 
@@ -1497,7 +1937,8 @@ export const api = {
   async getDatabaseStatus(): Promise<any> {
     try {
       const res = await freshFetch('/api/database/status');
-      if (res.ok) {
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
         return await res.json();
       }
     } catch (e) {
@@ -1505,9 +1946,9 @@ export const api = {
     }
     return {
       status: isOnline() ? 'unknown' : 'offline',
-      storageType: 'Local Emergency Cache',
+      storageType: 'Central Server / Cloud Firestore',
       counts: {
-        users: (getCache<User[]>(STORAGE_KEYS.CACHED_USERS) || []).length,
+        users: 0,
         departments: (getCache<Department[]>(STORAGE_KEYS.CACHED_DEPARTMENTS) || []).length,
         locations: (getCache<WorkLocation[]>(STORAGE_KEYS.CACHED_LOCATIONS) || []).length,
         attendance: (getCache<AttendanceRecord[]>(STORAGE_KEYS.CACHED_ATTENDANCE) || []).length,
@@ -1523,23 +1964,61 @@ export const api = {
     projectId?: string;
     timestamp: string;
   }> {
-    const res = await freshFetch('/api/database/backup', { method: 'POST' });
-    if (!res.ok) {
-      throw new Error('ไม่สามารถสร้างจุดสำรองฐานข้อมูลได้');
-    }
-    return res.json();
+    return callBackendJson('/api/database/backup', { method: 'POST' }, 'ไม่สามารถสร้างจุดสำรองฐานข้อมูลได้');
   },
 
   async verifyAndRepairDatabase(): Promise<{ status: string; repaired: boolean; message: string; counts: any }> {
-    const res = await freshFetch('/api/database/verify', { method: 'POST' });
+    return callBackendJson('/api/database/verify', { method: 'POST' }, 'ไม่สามารถตรวจสอบฐานข้อมูลได้');
+  },
+
+  async getBackupSnapshots(): Promise<{
+    backups: BackupSnapshotInfo[];
+    retentionDays: number;
+    scheduleTime: string;
+  }> {
+    return callBackendJson('/api/database/backups', undefined, 'ไม่สามารถโหลดรายการไฟล์สำรองได้');
+  },
+
+  async restoreFullDatabase(payload: { backupId?: string; snapshot?: any }): Promise<{
+    message: string;
+    counts: { users: number; departments: number; locations: number; attendance: number };
+  }> {
+    const data = await callBackendJson<{
+      message: string;
+      counts: { users: number; departments: number; locations: number; attendance: number };
+    }>(
+      '/api/database/restore',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      'ไม่สามารถกู้คืนฐานข้อมูลได้'
+    );
+    clearRuntimeEntityCache();
+    notifyLocalMutation('attendance_updated');
+    notifyLocalMutation('users_updated');
+    return data;
+  },
+
+  async downloadBackupSnapshotFile(filename: string): Promise<void> {
+    const res = await freshFetch(`/api/database/backups/${encodeURIComponent(filename)}/download`);
     if (!res.ok) {
-      throw new Error('ไม่สามารถตรวจสอบฐานข้อมูลได้');
+      throw new Error('ไม่สามารถดาวน์โหลดไฟล์สำรองได้');
     }
-    return res.json();
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
 
   getBackupDownloadUrl(): string {
-    return '/api/database/export';
+    return apiUrl('/api/database/export');
   },
 
   // Real-Time Cross-Device Sync Check
@@ -1557,9 +2036,7 @@ export const api = {
       if (res.ok && contentType.includes('application/json')) {
         return await res.json();
       }
-    } catch {
-      // fallback to Cloud Firestore
-    }
+    } catch {}
     return await getSyncMetaFromFirestore();
   },
 
@@ -1577,7 +2054,8 @@ export const api = {
   }> {
     try {
       const res = await freshFetch('/api/firebase-status');
-      if (res.ok) {
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
         return await res.json();
       }
     } catch (e) {
@@ -1591,8 +2069,8 @@ export const api = {
       status: isFirestoreQuotaLimited() ? 'quota_limited' : 'offline',
       cloudProtected: true,
       counts: {
-        users: 57,
-        locations: 5,
+        users: 0,
+        locations: 0,
         departments: 9,
         attendance: 0,
       },
@@ -1600,10 +2078,6 @@ export const api = {
   },
 
   async syncFirebase(): Promise<{ success: boolean; quotaLimited?: boolean; message: string; counts: any }> {
-    const res = await freshFetch('/api/firebase-sync', { method: 'POST' });
-    if (!res.ok) {
-      throw new Error('ไม่สามารถเชื่อมต่อซิงค์กับ Cloud Firestore ได้');
-    }
-    return await res.json();
+    return callBackendJson('/api/firebase-sync', { method: 'POST' }, 'ไม่สามารถเชื่อมต่อซิงค์กับ Cloud Firestore ได้');
   },
 };

@@ -91,7 +91,7 @@ export const ShareAppModal: React.FC<ShareAppModalProps> = ({
   const selectedUser = users.find((u) => u.id === selectedUserId) || currentUser;
   const userPassword =
     passwordsMap[selectedUser.id] ||
-    (selectedUser.username === 'admin' ? 'admin123' : '123456');
+    'เข้ารหัสด้วย bcrypt (ติดต่อผู้ดูแลระบบหากต้องการรีเซ็ต)';
 
   // Personal Direct Login URL with auto-fill username query
   const personalLoginUrl = `${baseUrl}?u=${encodeURIComponent(selectedUser.username)}`;

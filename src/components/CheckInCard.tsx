@@ -1,10 +1,19 @@
 import React, { useState, useEffect } from 'react';
-import { LogIn, LogOut, Clock, Calendar, CheckCircle, ShieldAlert, Sparkles, Building2, Bell, MapPin, Smartphone } from 'lucide-react';
+import { LogIn, LogOut, Clock, Calendar, CheckCircle, ShieldAlert, Sparkles, Building2, Bell, MapPin, Smartphone, QrCode, HeartHandshake } from 'lucide-react';
 import { User, AttendanceType, WorkLocation } from '../types';
 import { CameraCapture } from './CameraCapture';
 import { LocationPicker, LocationData } from './LocationPicker';
 import { api, isOnline } from '../services/api';
 import { getThaiDateTime } from '../utils/thaiTime';
+
+const VOLUNTEER_MISSION_PRESETS = [
+  'ออกเหตุฉุกเฉิน 1669',
+  'กู้ภัยอุบัติเหตุ ว.40',
+  'ช่วยเหลือผู้ป่วย / ส่งต่อ รพ.',
+  'สงเคราะห์ชุมชน / มอบสิ่งของ',
+  'ประจำจุดบริการประชาชน',
+  'สแตนด์บายศูนย์วิทยุบัวหลวง',
+];
 
 interface CheckInCardProps {
   currentUser: User;
@@ -36,6 +45,8 @@ export const CheckInCard: React.FC<CheckInCardProps> = ({
     message: string;
     isOffline?: boolean;
     lineStatus?: string;
+    qrVerificationCode?: string;
+    address?: string;
   } | null>(null);
 
   // Digital clock interval & Thai time sync
@@ -93,6 +104,7 @@ export const CheckInCard: React.FC<CheckInCardProps> = ({
         longitude: location.longitude,
         accuracy: location.accuracy,
         locationName: location.locationName,
+        address: location.detailedAddress || location.locationName,
         workLocationId: location.selectedWorkLocationId || 'loc_bualuang_hq',
         note: note.trim(),
       });
@@ -103,6 +115,8 @@ export const CheckInCard: React.FC<CheckInCardProps> = ({
         message: res.message,
         isOffline: res.offline,
         lineStatus: res.record.lineNotificationStatus,
+        qrVerificationCode: res.record.qrVerificationCode,
+        address: res.record.address || res.record.locationName,
       });
 
       // Clear note & photo after success
@@ -211,9 +225,21 @@ export const CheckInCard: React.FC<CheckInCardProps> = ({
               <div className="flex-1 text-xs sm:text-sm min-w-0">
                 <p className="font-bold">{statusFeedback.title}</p>
                 <p className="mt-0.5 opacity-90 break-words">{statusFeedback.message}</p>
+                {statusFeedback.address && (
+                  <p className="mt-1 text-[11px] opacity-85 flex items-center gap-1 break-words">
+                    <MapPin className="w-3.5 h-3.5 shrink-0" />
+                    <span>{statusFeedback.address}</span>
+                  </p>
+                )}
+                {statusFeedback.qrVerificationCode && (
+                  <p className="mt-1.5 text-[11px] font-mono bg-white/80 text-indigo-800 px-2 py-0.5 rounded-lg border border-indigo-200 inline-flex items-center gap-1.5">
+                    <QrCode className="w-3.5 h-3.5 shrink-0" />
+                    <span>รหัสยืนยัน: {statusFeedback.qrVerificationCode}</span>
+                  </p>
+                )}
                 {statusFeedback.isOffline && (
-                  <p className="mt-1 text-xs text-amber-700 bg-amber-100/70 p-1.5 rounded-lg inline-block">
-                    ⚡ ข้อมูลถูกบันทึกในอุปกรณ์แล้ว และจะส่งแจ้งเตือนเข้า LINE เมื่อเชื่อมต่ออินเทอร์เน็ต
+                  <p className="mt-1.5 text-xs text-amber-800 bg-amber-100/80 p-1.5 rounded-lg inline-block">
+                    ⚡ บันทึกลง IndexedDB Offline Queue ชั่วคราวแล้ว และจะซิงค์อัตโนมัติเข้าฐานข้อมูลกลางทันทีเมื่อมีอินเทอร์เน็ต
                   </p>
                 )}
               </div>
@@ -264,25 +290,54 @@ export const CheckInCard: React.FC<CheckInCardProps> = ({
             </div>
 
             {/* Step 3: Note or Volunteer Mission */}
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1.5 flex items-center justify-between">
-                <span>
-                  {isVolunteer ? '3. ภารกิจจิตอาสา / กิจกรรมสาธารณะ' : '3. หมายเหตุ / งานที่ปฏิบัติ (ถ้ามี)'}
+            <div className={isVolunteer ? 'p-3.5 rounded-2xl bg-emerald-50/70 border border-emerald-200 space-y-2.5' : ''}>
+              <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1.5 flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5">
+                  {isVolunteer && <HeartHandshake className="w-4 h-4 text-emerald-600 shrink-0" />}
+                  {isVolunteer ? '3. บันทึกภารกิจอาสาสมัคร / จิตอาสา' : '3. หมายเหตุ / งานที่ปฏิบัติ (ถ้ามี)'}
                 </span>
                 {isVolunteer && (
-                  <span className="text-[11px] text-emerald-700 font-normal">ระบุภารกิจหรือรหัสแจ้งเหตุ</span>
+                  <span className="text-[11px] text-emerald-700 font-semibold normal-case">เลือกภารกิจด่วนหรือพิมพ์เอง</span>
                 )}
               </label>
+
+              {isVolunteer && (
+                <div className="flex flex-wrap gap-1.5">
+                  {VOLUNTEER_MISSION_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() =>
+                        setNote((prev) =>
+                          prev.trim()
+                            ? prev.includes(preset)
+                              ? prev
+                              : `${prev.trim()} • ${preset}`
+                            : preset
+                        )
+                      }
+                      className={`text-[11px] px-2.5 py-1 rounded-lg border transition cursor-pointer font-medium ${
+                        note.includes(preset)
+                          ? 'bg-emerald-600 text-white border-emerald-600'
+                          : 'bg-white text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                      }`}
+                    >
+                      + {preset}
+                    </button>
+                  ))}
+                </div>
+              )}
+
               <textarea
                 rows={2}
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
                 placeholder={
                   isVolunteer
-                    ? 'เช่น ออกเหตุ ว.40 อุบัติเหตุ จยย. แยกอโศก, แจกจ่ายอาหารชุมชน...'
+                    ? 'เช่น ออกเหตุ ว.40 อุบัติเหตุ จยย., ช่วยเหลือผู้ป่วย, แจกจ่ายอาหารชุมชน...'
                     : 'เช่น เข้าเวรกู้ชีพกะเช้า, ประจำจุดตรวจการณ์, ส่งต่อผู้ป่วย...'
                 }
-                className="w-full text-xs sm:text-sm p-3 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent bg-slate-50/50 resize-none"
+                className="w-full text-xs sm:text-sm p-3 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent bg-white resize-none"
               />
             </div>
           </div>

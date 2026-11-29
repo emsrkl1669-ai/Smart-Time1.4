@@ -1,5 +1,20 @@
 {
   "entities": {
+    "UserDocument": {
+      "title": "UserDocument",
+      "description": "Uploaded user attachment (ID card, certificate, license, contract)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "mimeType": { "type": "string" },
+        "sizeBytes": { "type": "number" },
+        "dataUrl": { "type": "string" },
+        "uploadedAt": { "type": "string" },
+        "category": { "type": "string" }
+      },
+      "required": ["id", "name", "mimeType", "uploadedAt"]
+    },
     "User": {
       "title": "User",
       "description": "User account for staff, rescue volunteers, and administrators",
@@ -8,6 +23,8 @@
         "id": { "type": "string" },
         "username": { "type": "string" },
         "password": { "type": "string" },
+        "passwordHash": { "type": "string" },
+        "passwordDisabled": { "type": "boolean" },
         "fullName": { "type": "string" },
         "role": { "type": "string", "enum": ["admin", "employee", "volunteer"] },
         "departmentId": { "type": "string" },
@@ -17,6 +34,15 @@
         "phoneNumber": { "type": "string" },
         "profileImage": { "type": "string" },
         "status": { "type": "string", "enum": ["active", "inactive"] },
+        "startDate": { "type": "string" },
+        "membershipExpiryDate": { "type": "string" },
+        "documents": {
+          "type": "array",
+          "items": { "$ref": "#/entities/UserDocument" }
+        },
+        "lastLoginAt": { "type": "string" },
+        "lastLoginIp": { "type": "string" },
+        "lastLoginDevice": { "type": "string" },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }
       },
@@ -61,10 +87,11 @@
     },
     "AttendanceRecord": {
       "title": "AttendanceRecord",
-      "description": "Check-in and check-out attendance records with GPS and photo",
+      "description": "Check-in and check-out attendance records with GPS, photo, device, IP, and QR code",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
+        "clientRecordId": { "type": "string" },
         "userId": { "type": "string" },
         "userName": { "type": "string" },
         "userRole": { "type": "string", "enum": ["admin", "employee", "volunteer"] },
@@ -79,11 +106,16 @@
         "longitude": { "type": "number" },
         "accuracy": { "type": "number" },
         "locationName": { "type": "string" },
+        "address": { "type": "string" },
         "workLocationId": { "type": "string" },
         "workLocationName": { "type": "string" },
         "isWithinGeofence": { "type": "boolean" },
         "distanceFromLocationMeters": { "type": "number" },
         "deviceOs": { "type": "string" },
+        "deviceInfo": { "type": "string" },
+        "userAgent": { "type": "string" },
+        "ipAddress": { "type": "string" },
+        "qrVerificationCode": { "type": "string" },
         "note": { "type": "string" },
         "isOfflineRecord": { "type": "boolean" },
         "lineNotificationStatus": { "type": "string" },
@@ -125,6 +157,29 @@
         "responseDetails": { "type": "string" }
       },
       "required": ["id", "recordId", "userName", "type", "timestamp", "status"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Enterprise audit log of security, authentication, attendance, and administrative actions",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "timestamp": { "type": "string" },
+        "action": { "type": "string" },
+        "userId": { "type": "string" },
+        "username": { "type": "string" },
+        "actorName": { "type": "string" },
+        "role": { "type": "string" },
+        "targetId": { "type": "string" },
+        "targetName": { "type": "string" },
+        "ipAddress": { "type": "string" },
+        "userAgent": { "type": "string" },
+        "device": { "type": "string" },
+        "status": { "type": "string", "enum": ["success", "failure"] },
+        "reason": { "type": "string" },
+        "details": { "type": "string" }
+      },
+      "required": ["id", "timestamp", "action", "status"]
     },
     "BackupSnapshot": {
       "title": "BackupSnapshot",
@@ -171,6 +226,10 @@
     "/lineLogs/{logId}": {
       "schema": { "$ref": "#/entities/LineNotificationLog" },
       "description": "Collection of LINE notification logs"
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Collection of enterprise audit logs"
     },
     "/backups/{backupId}": {
       "schema": { "$ref": "#/entities/BackupSnapshot" },

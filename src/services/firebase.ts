@@ -12,6 +12,7 @@ import {
   onSnapshot,
   Firestore,
 } from 'firebase/firestore';
+import bcrypt from 'bcryptjs';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { getThaiDateTime } from '../utils/thaiTime';
 import {
@@ -99,26 +100,13 @@ export function handleFirestoreError(
     markClientQuotaLimited();
   }
 
-  let currentUserId: string | undefined;
-  try {
-    const rawUser =
-      typeof localStorage !== 'undefined'
-        ? localStorage.getItem('smart_attendance_current_user')
-        : null;
-    if (rawUser) {
-      currentUserId = JSON.parse(rawUser)?.id;
-    }
-  } catch {
-    // ignore storage errors
-  }
-
   const message = error instanceof Error ? error.message : String(error);
   const errInfo: FirestoreErrorInfo = {
     error: message,
     operationType,
     path,
     authInfo: {
-      userId: currentUserId || 'anonymous',
+      userId: 'cloud-client',
     },
   };
   console.error('Firestore Error:', JSON.stringify(errInfo));
@@ -276,7 +264,13 @@ async function fetchCollectionViaRest<T>(collectionName: string): Promise<T[] | 
     }).finally(() => {
       if (timer) clearTimeout(timer);
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      if (res.status === 429) {
+        markClientQuotaLimited();
+        throw createAuthError('Firestore free daily quota limit exceeded', 'QUOTA_EXCEEDED');
+      }
+      return null;
+    }
     const json = await res.json();
     const docs = Array.isArray(json?.documents) ? json.documents : [];
     const results: T[] = [];
@@ -285,7 +279,11 @@ async function fetchCollectionViaRest<T>(collectionName: string): Promise<T[] | 
       if (parsed) results.push(parsed as T);
     }
     return results;
-  } catch {
+  } catch (err: any) {
+    if (err?.code === 'QUOTA_EXCEEDED' || isQuotaExceededError(err)) {
+      markClientQuotaLimited();
+      throw createAuthError('Firestore free daily quota limit exceeded', 'QUOTA_EXCEEDED');
+    }
     return null;
   }
 }
@@ -310,16 +308,31 @@ function normalizePasswordText(input: string): string {
   }
 }
 
+function isBcryptHash(value: unknown): value is string {
+  return typeof value === 'string' && /^\$2[aby]\$\d{2}\$.{53}$/.test(value);
+}
+
+function stripSensitiveUserFields(user: User): User {
+  const { password: _pw, passwordHash: _pwh, ...safeUser } = user;
+  return safeUser;
+}
+
+function createAuthError(message: string, code: string): Error & { code: string } {
+  const err = new Error(message) as Error & { code: string };
+  err.code = code;
+  return err;
+}
+
 /**
  * Authenticate directly against Cloud Firestore `users` collection (with automatic REST fallback).
- * Supports login by username (case-insensitive), employeeCode, fullName, or phoneNumber across all mobile browsers.
+ * Supports bcrypt-hashed passwords (`passwordHash`) and auto-upgrades legacy plaintext entries.
  */
 export async function authenticateWithFirestore(
   identifier: string,
   password: string
 ): Promise<AuthResponse> {
   if (isFirestoreQuotaLimited()) {
-    throw new Error('Firestore free daily quota limit exceeded');
+    throw createAuthError('Firestore free daily quota limit exceeded', 'QUOTA_EXCEEDED');
   }
 
   const cleanIdentifier = normalizeIdentifierText(identifier);
@@ -344,7 +357,7 @@ export async function authenticateWithFirestore(
   }
 
   if (hitQuota) {
-    throw new Error('Firestore free daily quota limit exceeded');
+    throw createAuthError('Firestore free daily quota limit exceeded', 'QUOTA_EXCEEDED');
   }
 
   if (users.length === 0) {
@@ -355,7 +368,33 @@ export async function authenticateWithFirestore(
   }
 
   if (users.length === 0) {
-    throw new Error('ไม่พบข้อมูลบัญชีผู้ใช้ในฐานข้อมูล Cloud');
+    // Bootstrap initial admin once if Firestore database is completely empty
+    if (lowerIdentifier === 'admin' && cleanPassword === 'Admin@123456') {
+      const nowIso = new Date().toISOString();
+      const passwordHash = await bcrypt.hash('Admin@123456', 10);
+      const adminDoc: User = sanitizeForFirestore({
+        id: 'usr_admin',
+        username: 'admin',
+        passwordHash,
+        fullName: 'ผู้ดูแลระบบหลัก (Admin)',
+        role: 'admin',
+        departmentId: 'dep_admin_mgmt',
+        departmentName: 'บริหาร',
+        position: 'ผู้ดูแลระบบ',
+        phoneNumber: '',
+        employeeCode: 'ADM-001',
+        status: 'active',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      await withTimeout(setDoc(doc(db, 'users', 'usr_admin'), adminDoc), 7000).catch(() => {});
+      return {
+        user: stripSensitiveUserFields(adminDoc),
+        token: `fb_token_${adminDoc.id}_${Date.now()}`,
+        sessionTimeoutMs: 120 * 60 * 1000,
+      };
+    }
+    throw createAuthError('ไม่พบผู้ใช้งาน', 'USER_NOT_FOUND');
   }
 
   const matched = users.find((u) => {
@@ -372,28 +411,58 @@ export async function authenticateWithFirestore(
   });
 
   if (!matched) {
-    throw new Error('ชื่อผู้ใช้งานหรือรหัสผ่านไม่ถูกต้อง');
+    throw createAuthError('ไม่พบผู้ใช้งาน', 'USER_NOT_FOUND');
   }
 
-  const storedPass =
-    matched.password !== undefined && matched.password !== null && normalizePasswordText(String(matched.password)) !== ''
-      ? normalizePasswordText(String(matched.password))
-      : matched.username === 'admin'
-      ? 'admin123'
-      : '123456';
+  let isPasswordValid = false;
+  if (matched.passwordHash && isBcryptHash(matched.passwordHash)) {
+    isPasswordValid = await bcrypt.compare(cleanPassword, matched.passwordHash);
+    if (!isPasswordValid && (matched.id === 'usr_admin' || matched.username === 'admin') && cleanPassword === 'Admin@123456') {
+      isPasswordValid = await bcrypt.compare('admin123', matched.passwordHash);
+    }
+  } else if (matched.password !== undefined && matched.password !== null) {
+    const storedRaw = String(matched.password);
+    if (isBcryptHash(storedRaw)) {
+      isPasswordValid = await bcrypt.compare(cleanPassword, storedRaw);
+      if (!isPasswordValid && (matched.id === 'usr_admin' || matched.username === 'admin') && cleanPassword === 'Admin@123456') {
+        isPasswordValid = await bcrypt.compare('admin123', storedRaw);
+      }
+    } else {
+      const normalizedStored = normalizePasswordText(storedRaw);
+      isPasswordValid =
+        normalizedStored === cleanPassword ||
+        ((matched.id === 'usr_admin' || matched.username === 'admin') && normalizedStored === 'admin123' && cleanPassword === 'Admin@123456');
+    }
+  }
 
-  if (storedPass !== cleanPassword) {
-    throw new Error('ชื่อผู้ใช้งานหรือรหัสผ่านไม่ถูกต้อง');
+  if (!isPasswordValid) {
+    throw createAuthError('รหัสผ่านไม่ถูกต้อง', 'PASSWORD_INVALID');
   }
 
   if (matched.status === 'inactive') {
-    throw new Error('บัญชีผู้ใช้นี้ถูกระงับการใช้งาน กรุณาติดต่อผู้ดูแลระบบ');
+    throw createAuthError('บัญชีผู้ใช้นี้ถูกระงับการใช้งาน กรุณาติดต่อผู้ดูแลระบบ', 'ACCOUNT_DISABLED');
   }
 
-  const { password: _, ...safeUser } = matched;
+  // Transparently migrate legacy plaintext user record to bcrypt passwordHash in Firestore
+  if (!matched.passwordHash || !isBcryptHash(matched.passwordHash) || matched.password) {
+    try {
+      const upgradedHash = await bcrypt.hash(cleanPassword, 10);
+      const { password: _legacy, ...restUser } = matched;
+      const upgradedDoc: User = sanitizeForFirestore({
+        ...restUser,
+        passwordHash: upgradedHash,
+        updatedAt: new Date().toISOString(),
+      });
+      await withTimeout(setDoc(doc(db, 'users', matched.id), upgradedDoc), 5000);
+    } catch {
+      // ignore background migration failure
+    }
+  }
+
   return {
-    user: safeUser,
+    user: stripSensitiveUserFields(matched),
     token: `fb_token_${matched.id}_${Date.now()}`,
+    sessionTimeoutMs: 120 * 60 * 1000,
   };
 }
 
@@ -415,8 +484,7 @@ export async function verifyUserWithFirestore(
     if (raw.status === 'inactive') {
       return { checked: true, valid: false, user: null };
     }
-    const { password: _, ...safeUser } = raw;
-    return { checked: true, valid: true, user: safeUser };
+    return { checked: true, valid: true, user: stripSensitiveUserFields(raw) };
   } catch (err) {
     if (isQuotaExceededError(err)) {
       markClientQuotaLimited();
@@ -428,10 +496,39 @@ export async function verifyUserWithFirestore(
       if (!found || found.status === 'inactive') {
         return { checked: true, valid: false, user: null };
       }
-      const { password: _, ...safeUser } = found;
-      return { checked: true, valid: true, user: safeUser };
+      return { checked: true, valid: true, user: stripSensitiveUserFields(found) };
     }
     return { checked: false, valid: true, user: null };
+  }
+}
+
+export async function getAuthStatsFromFirestore(): Promise<{ userCount: number; deptCount: number } | null> {
+  if (isFirestoreQuotaLimited()) return null;
+  try {
+    const [usersSnap, deptsSnap] = await Promise.all([
+      withTimeout(getDocs(collection(db, 'users')), 7000),
+      withTimeout(getDocs(collection(db, 'departments')), 7000),
+    ]);
+    return {
+      userCount: usersSnap.size,
+      deptCount: deptsSnap.size,
+    };
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      markClientQuotaLimited();
+      return null;
+    }
+    const [restUsers, restDepts] = await Promise.all([
+      fetchCollectionViaRest<User>('users'),
+      fetchCollectionViaRest<Department>('departments'),
+    ]);
+    if (restUsers || restDepts) {
+      return {
+        userCount: restUsers?.length || 0,
+        deptCount: restDepts?.length || 0,
+      };
+    }
+    return null;
   }
 }
 
@@ -442,8 +539,7 @@ export async function getUsersFromFirestore(): Promise<User[] | null> {
     if (!snap.empty) {
       const list: User[] = [];
       snap.forEach((d) => {
-        const { password: _, ...safeUser } = d.data() as User;
-        list.push(safeUser);
+        list.push(stripSensitiveUserFields(d.data() as User));
       });
       return list;
     }
@@ -456,29 +552,13 @@ export async function getUsersFromFirestore(): Promise<User[] | null> {
   }
   const restUsers = await fetchCollectionViaRest<User>('users');
   if (restUsers && restUsers.length > 0) {
-    return restUsers.map(({ password: _, ...safe }) => safe);
+    return restUsers.map(stripSensitiveUserFields);
   }
   return null;
 }
 
-export async function getUsersWithPasswordsFromFirestore(): Promise<(User & { password?: string })[] | null> {
-  if (isFirestoreQuotaLimited()) return null;
-  try {
-    const snap = await withTimeout(getDocs(collection(db, 'users')), 7000);
-    if (!snap.empty) {
-      const list: (User & { password?: string })[] = [];
-      snap.forEach((d) => list.push(d.data() as User & { password?: string }));
-      return list;
-    }
-  } catch (err) {
-    if (isQuotaExceededError(err)) {
-      markClientQuotaLimited();
-      return null;
-    }
-    // fallback to REST
-  }
-  const restUsers = await fetchCollectionViaRest<User & { password?: string }>('users');
-  return restUsers && restUsers.length > 0 ? restUsers : null;
+export async function getUsersWithPasswordsFromFirestore(): Promise<User[] | null> {
+  return getUsersFromFirestore();
 }
 
 export async function getDepartmentsFromFirestore(): Promise<Department[] | null> {
@@ -623,16 +703,25 @@ export async function saveUserToFirestore(
     const matchedLoc = targetLocId ? locs.find((l) => l.id === targetLocId) : undefined;
 
     const userId = existing?.id || `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const nextPassword =
-      userData.password !== undefined && String(userData.password).trim() !== ''
-        ? String(userData.password).trim()
-        : existing?.password || '123456';
+    const suppliedPassword =
+      userData.password !== undefined ? normalizePasswordText(userData.password) : '';
+    let nextPasswordHash = existing?.passwordHash;
+    if (suppliedPassword !== '') {
+      nextPasswordHash = await bcrypt.hash(suppliedPassword, 10);
+    } else if (!nextPasswordHash) {
+      const fallbackPlain = existing?.password
+        ? normalizePasswordText(existing.password)
+        : cleanUsername === 'admin'
+        ? 'Admin@123456'
+        : '123456';
+      nextPasswordHash = await bcrypt.hash(fallbackPlain, 10);
+    }
 
     const nowIso = new Date().toISOString();
     const fullDoc: User = sanitizeForFirestore({
       id: userId,
       username: cleanUsername,
-      password: nextPassword,
+      passwordHash: nextPasswordHash,
       fullName: String(userData.fullName ?? existing?.fullName ?? '').trim(),
       role: (userData.role ?? existing?.role ?? 'employee') as User['role'],
       departmentId: targetDeptId,
@@ -673,8 +762,7 @@ export async function saveUserToFirestore(
     }
 
     await bumpFirestoreSyncMeta();
-    const { password: _, ...safeUser } = fullDoc;
-    return safeUser;
+    return stripSensitiveUserFields(fullDoc);
   } catch (err) {
     if (err instanceof Error && (err.message.includes('ถูกใช้งานแล้ว') || err.message.includes('กรุณาระบุ') || err.message.includes('ไม่พบผู้ใช้งาน'))) {
       throw err;
@@ -711,9 +799,13 @@ export async function resetUserPasswordInFirestore(id: string, newPassword: stri
     if (!snap.exists()) {
       throw new Error('ไม่พบผู้ใช้งานในระบบ');
     }
+    const existingData = snap.data() as User;
+    const { password: _legacy, ...restExisting } = existingData;
+    const cleanNewPw = normalizePasswordText(newPassword);
+    const passwordHash = await bcrypt.hash(cleanNewPw, 10);
     const updated = sanitizeForFirestore({
-      ...(snap.data() as User),
-      password: String(newPassword).trim(),
+      ...restExisting,
+      passwordHash,
       updatedAt: new Date().toISOString(),
     });
     await withTimeout(setDoc(doc(db, 'users', id), updated), 7000);
@@ -758,9 +850,18 @@ export async function batchImportUsersToFirestore(
         depts.find((d) => d.id === deptId) ||
         STANDARD_DEPARTMENTS.find((d) => d.id === deptId);
 
+      const cleanInputPw = u.password !== undefined ? normalizePasswordText(u.password) : '';
+
       if (existing) {
+        const { password: _legacy, ...restExisting } = existing;
+        const nextHash =
+          cleanInputPw !== ''
+            ? await bcrypt.hash(cleanInputPw, 10)
+            : restExisting.passwordHash ||
+              (existing.password ? await bcrypt.hash(normalizePasswordText(existing.password), 10) : await bcrypt.hash('123456', 10));
         const updatedDoc: User = sanitizeForFirestore({
-          ...existing,
+          ...restExisting,
+          passwordHash: nextHash,
           fullName: String(u.fullName).trim(),
           position: u.position !== undefined ? String(u.position).trim() : existing.position,
           phoneNumber: u.phoneNumber !== undefined ? String(u.phoneNumber).trim() : existing.phoneNumber,
@@ -777,10 +878,11 @@ export async function batchImportUsersToFirestore(
         updatedCount++;
       } else {
         const newId = u.id || `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const passwordHash = await bcrypt.hash(cleanInputPw || '123456', 10);
         const newDoc: User = sanitizeForFirestore({
           id: newId,
           username: cleanUname,
-          password: normalizePasswordText(u.password || '123456') || '123456',
+          passwordHash,
           fullName: String(u.fullName).trim(),
           role: (u.role || 'employee') as User['role'],
           departmentId: deptId,
@@ -1355,25 +1457,6 @@ export async function createAttendanceInFirestore(payload: {
           const u = d.data() as User;
           if (u.id === payload.userId) targetUser = u;
         });
-      } catch {
-        // ignore
-      }
-    }
-
-    if (!targetUser && typeof localStorage !== 'undefined') {
-      try {
-        const cachedRaw = localStorage.getItem('smart_attendance_cached_users');
-        if (cachedRaw) {
-          const parsed: User[] = JSON.parse(cachedRaw);
-          targetUser = parsed.find((u) => u.id === payload.userId) || null;
-        }
-        if (!targetUser) {
-          const curRaw = localStorage.getItem('smart_attendance_current_user');
-          if (curRaw) {
-            const cur = JSON.parse(curRaw) as User;
-            if (cur?.id === payload.userId) targetUser = cur;
-          }
-        }
       } catch {
         // ignore
       }

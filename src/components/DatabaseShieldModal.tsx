@@ -12,14 +12,14 @@ import {
   Building2,
   MapPin,
   ClipboardList,
-  Lock,
-  Sparkles,
   Server,
-  CloudCheck,
   FileText,
+  RotateCcw,
+  CalendarClock,
+  Upload,
 } from 'lucide-react';
 import { api, getOfflineQueue, freshFetch } from '../services/api';
-import { AttendanceRecord } from '../types';
+import { AttendanceRecord, BackupSnapshotInfo } from '../types';
 import { exportToPDF, triggerBrowserDownload } from '../utils/export';
 import { getThaiDateTime } from '../utils/thaiTime';
 
@@ -38,20 +38,28 @@ export const DatabaseShieldModal: React.FC<DatabaseShieldModalProps> = ({
 }) => {
   const [dbStatus, setDbStatus] = useState<any>(null);
   const [firebaseStatus, setFirebaseStatus] = useState<any>(null);
+  const [backups, setBackups] = useState<BackupSnapshotInfo[]>([]);
+  const [retentionDays, setRetentionDays] = useState(365);
   const [isLoading, setIsLoading] = useState(false);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
   const [offlineCount, setOfflineCount] = useState(0);
+  const [restoreConfirmId, setRestoreConfirmId] = useState<string | null>(null);
+  const [uploadedSnapshot, setUploadedSnapshot] = useState<{ name: string; data: any } | null>(null);
 
   const loadStatus = async () => {
     setIsLoading(true);
     try {
-      const [status, fbStatus] = await Promise.all([
+      const [status, fbStatus, queue, backupListRes] = await Promise.all([
         api.getDatabaseStatus(),
         api.getFirebaseStatus(),
+        getOfflineQueue(),
+        api.getBackupSnapshots().catch(() => ({ backups: [], retentionDays: 365, scheduleTime: '00:00 น.' })),
       ]);
       setDbStatus(status);
       setFirebaseStatus(fbStatus);
-      setOfflineCount(getOfflineQueue().length);
+      setOfflineCount(queue.length);
+      setBackups(backupListRes.backups || []);
+      if (backupListRes.retentionDays) setRetentionDays(backupListRes.retentionDays);
     } catch (e) {
       console.warn('Failed to get database status', e);
     } finally {
@@ -61,13 +69,12 @@ export const DatabaseShieldModal: React.FC<DatabaseShieldModalProps> = ({
 
   useEffect(() => {
     if (isOpen) {
-      loadStatus();
+      void loadStatus();
     }
   }, [isOpen]);
 
   if (!isOpen) return null;
 
-  // Handle Verify and Repair
   const handleVerifyAndRepair = async () => {
     setIsLoading(true);
     setActionFeedback(null);
@@ -83,7 +90,6 @@ export const DatabaseShieldModal: React.FC<DatabaseShieldModalProps> = ({
     }
   };
 
-  // Handle Create Instant Backup Snapshot
   const handleCreateSnapshot = async () => {
     setIsLoading(true);
     setActionFeedback(null);
@@ -99,7 +105,6 @@ export const DatabaseShieldModal: React.FC<DatabaseShieldModalProps> = ({
     }
   };
 
-  // Handle Backup to Firebase + Download JSON file
   const handleBackupToFirebaseAndDownloadJson = async () => {
     setIsLoading(true);
     setActionFeedback(null);
@@ -125,7 +130,6 @@ export const DatabaseShieldModal: React.FC<DatabaseShieldModalProps> = ({
     }
   };
 
-  // Handle PDF Report Download
   const handleDownloadPDF = async () => {
     setIsLoading(true);
     setActionFeedback(null);
@@ -137,6 +141,7 @@ export const DatabaseShieldModal: React.FC<DatabaseShieldModalProps> = ({
         `SmartTime-Backup-Report-${dateStr}.pdf`,
         'รายงานบันทึกเวลาเข้า-ออกงาน (Smart Time Attendance)'
       );
+      await api.logExportAudit('PDF_BACKUP', recs.length, 'PDF จากศูนย์สำรองข้อมูล');
       setActionFeedback(`สร้างและดาวน์โหลดไฟล์ PDF เรียบร้อยแล้ว (${recs.length} รายการ)`);
     } catch (err: any) {
       setActionFeedback(err?.message || 'ไม่สามารถสร้างไฟล์ PDF ได้');
@@ -145,12 +150,12 @@ export const DatabaseShieldModal: React.FC<DatabaseShieldModalProps> = ({
     }
   };
 
-  // Handle Full Sync Offline + Central
   const handleFullSync = async () => {
     setIsLoading(true);
     setActionFeedback(null);
     try {
-      if (getOfflineQueue().length > 0) {
+      const q = await getOfflineQueue();
+      if (q.length > 0) {
         await api.syncOfflineData();
       }
       await onRefreshData();
@@ -163,7 +168,6 @@ export const DatabaseShieldModal: React.FC<DatabaseShieldModalProps> = ({
     }
   };
 
-  // Handle Cloud Firestore Force Sync
   const handleCloudSync = async () => {
     setIsLoading(true);
     setActionFeedback(null);
@@ -179,6 +183,46 @@ export const DatabaseShieldModal: React.FC<DatabaseShieldModalProps> = ({
     }
   };
 
+  const handleConfirmRestore = async () => {
+    if (!restoreConfirmId && !uploadedSnapshot) return;
+    setIsLoading(true);
+    setActionFeedback(null);
+    try {
+      const res = await api.restoreFullDatabase(
+        uploadedSnapshot ? { snapshot: uploadedSnapshot.data } : { backupId: restoreConfirmId! }
+      );
+      setRestoreConfirmId(null);
+      setUploadedSnapshot(null);
+      await onRefreshData();
+      await loadStatus();
+      setActionFeedback(
+        `${res.message} (บุคลากร ${res.counts.users} คน, ประวัติเวลา ${res.counts.attendance} รายการ)`
+      );
+    } catch (err: any) {
+      setActionFeedback(err?.message || 'กู้คืนข้อมูลไม่สำเร็จ');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleUploadRestoreJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object' || (!Array.isArray(parsed.users) && !Array.isArray(parsed.attendance))) {
+        setActionFeedback('ไฟล์ JSON ไม่ใช่รูปแบบ Backup ของ Smart Time');
+        return;
+      }
+      setUploadedSnapshot({ name: file.name, data: parsed });
+      setRestoreConfirmId(null);
+    } catch {
+      setActionFeedback('ไม่สามารถอ่านไฟล์ JSON สำรองได้');
+    }
+  };
+
   const counts = dbStatus?.counts || {
     users: 0,
     departments: 9,
@@ -188,7 +232,7 @@ export const DatabaseShieldModal: React.FC<DatabaseShieldModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4 overflow-y-auto animate-in fade-in">
-      <div className="bg-white rounded-3xl max-w-xl w-full overflow-hidden shadow-2xl border border-slate-100 flex flex-col my-auto max-h-[92dvh]">
+      <div className="bg-white rounded-3xl max-w-2xl w-full overflow-hidden shadow-2xl border border-slate-100 flex flex-col my-auto max-h-[92dvh]">
         {/* Header */}
         <div className="p-3.5 sm:p-5 bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -198,14 +242,14 @@ export const DatabaseShieldModal: React.FC<DatabaseShieldModalProps> = ({
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
                 <h3 className="font-bold text-sm sm:text-base leading-tight">
-                  ระบบฐานข้อมูลกลาง & ป้องกันข้อมูลสูญหาย
+                  ระบบสำรอง & กู้คืนฐานข้อมูลกลาง (Backup & Restore)
                 </h3>
                 <span className="px-2 py-0.5 rounded-full text-[10px] bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-semibold shrink-0">
-                  ACTIVE
+                  AUTO 00:00 ({retentionDays} วัน)
                 </span>
               </div>
               <p className="text-[11px] text-slate-300 truncate">
-                Centralized Cloud Database • ปลอดภัยจากข้อมูลสูญหาย 100%
+                Centralized Cloud DB • IndexedDB Offline Queue • เก็บไฟล์สำรองย้อนหลัง {retentionDays}+ วัน
               </p>
             </div>
           </div>
@@ -218,229 +262,271 @@ export const DatabaseShieldModal: React.FC<DatabaseShieldModalProps> = ({
           </button>
         </div>
 
-        {/* Modal Body */}
+        {/* Body */}
         <div className="p-3.5 sm:p-5 overflow-y-auto space-y-4 flex-1">
-          {/* Action Feedback Toast */}
           {actionFeedback && (
-            <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-2xl text-xs font-semibold flex items-center gap-2 animate-in fade-in">
+            <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-2xl text-xs font-semibold flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
               <span>{actionFeedback}</span>
             </div>
           )}
 
-          {/* Pending Offline Alert if any */}
+          {/* Inline Restore Confirmation */}
+          {(restoreConfirmId || uploadedSnapshot) && (
+            <div className="p-4 bg-rose-50 border-2 border-rose-300 rounded-2xl space-y-2.5 text-xs text-rose-900">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold text-sm">ยืนยันการกู้คืนฐานข้อมูล (Restore Snapshot)</p>
+                  <p className="mt-0.5">
+                    กำลังจะกู้คืนข้อมูลจาก:{' '}
+                    <strong className="font-mono">{uploadedSnapshot ? uploadedSnapshot.name : restoreConfirmId}</strong>
+                  </p>
+                  <p className="text-[11px] text-rose-700 mt-1">
+                    ระบบจะสำรองจุดปัจจุบันเก็บไว้ก่อนกู้คืนอัตโนมัติ และคงสิทธิ์ผู้ดูแลระบบที่กำลังใช้งานอยู่ไว้
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRestoreConfirmId(null);
+                    setUploadedSnapshot(null);
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-slate-700 font-semibold cursor-pointer"
+                >
+                  ยกเลิก
+                </button>
+                <button
+                  type="button"
+                  disabled={isLoading}
+                  onClick={handleConfirmRestore}
+                  className="px-4 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" /> ยืนยันกู้คืนข้อมูล
+                </button>
+              </div>
+            </div>
+          )}
+
           {offlineCount > 0 && (
             <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-2xl flex items-center justify-between gap-3 text-xs text-amber-900">
               <div className="flex items-center gap-2">
                 <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
                 <span>
-                  มีข้อมูลลงเวลาค้างอยู่ในอุปกรณ์นี้ <strong>{offlineCount} รายการ</strong> (รอซิงค์ขึ้นฐานข้อมูลกลาง)
+                  มีข้อมูลใน IndexedDB รอซิงค์ <strong>{offlineCount} รายการ</strong>
                 </span>
               </div>
               <button
                 type="button"
                 onClick={handleFullSync}
                 disabled={isLoading}
-                className="px-3 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-bold transition text-xs shrink-0 cursor-pointer shadow-xs"
+                className="px-3 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-bold text-xs shrink-0 cursor-pointer"
               >
                 ซิงค์ทันที
               </button>
             </div>
           )}
 
-          {/* Health Metrics Grid */}
+          {/* Health Grid */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
             <div className="bg-slate-50 p-3 rounded-2xl border border-slate-200 text-center">
               <Users className="w-4 h-4 text-indigo-600 mx-auto mb-1" />
-              <span className="text-[10px] text-slate-500 block">ผู้ใช้งานทั้งหมด</span>
+              <span className="text-[10px] text-slate-500 block">ผู้ใช้งาน</span>
               <span className="text-base font-bold text-slate-800">{counts.users} คน</span>
             </div>
-
             <div className="bg-slate-50 p-3 rounded-2xl border border-slate-200 text-center">
               <Building2 className="w-4 h-4 text-emerald-600 mx-auto mb-1" />
-              <span className="text-[10px] text-slate-500 block">แผนก / ฝ่าย</span>
+              <span className="text-[10px] text-slate-500 block">แผนก/ฝ่าย</span>
               <span className="text-base font-bold text-slate-800">{counts.departments} ฝ่าย</span>
             </div>
-
             <div className="bg-slate-50 p-3 rounded-2xl border border-slate-200 text-center">
               <MapPin className="w-4 h-4 text-rose-600 mx-auto mb-1" />
-              <span className="text-[10px] text-slate-500 block">จุดปฏิบัติงาน</span>
+              <span className="text-[10px] text-slate-500 block">จุดเช็คอิน</span>
               <span className="text-base font-bold text-slate-800">{counts.locations} จุด</span>
             </div>
-
             <div className="bg-slate-50 p-3 rounded-2xl border border-slate-200 text-center">
               <ClipboardList className="w-4 h-4 text-sky-600 mx-auto mb-1" />
-              <span className="text-[10px] text-slate-500 block">บันทึกเวลาทำงาน</span>
+              <span className="text-[10px] text-slate-500 block">บันทึกเวลา</span>
               <span className="text-base font-bold text-emerald-700">{counts.attendance} รายการ</span>
             </div>
           </div>
 
-          {/* Multi-Layer Security Architecture Card */}
-          <div className="bg-gradient-to-br from-slate-900 to-indigo-950 text-white p-4 sm:p-5 rounded-2xl border border-slate-800 shadow-md space-y-3">
-            <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
-              <div className="flex items-center gap-2">
-                <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                <span className="text-xs font-bold">ระบบเกราะป้องกันข้อมูลสูญหาย (Zero Data Loss Protection)</span>
-              </div>
-              <span className="text-[10px] bg-emerald-500/20 text-emerald-300 px-2 py-0.5 rounded-full border border-emerald-500/30">
-                100% ปลอดภัย
+          {/* Daily Schedule Status Card */}
+          <div className="bg-slate-900 text-white p-4 rounded-2xl space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold flex items-center gap-1.5 text-emerald-300">
+                <CalendarClock className="w-4 h-4" /> ตารางสำรองข้อมูลอัตโนมัติทุกวัน เวลา 00:00 น. (GMT+7)
+              </span>
+              <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-semibold">
+                เก็บย้อนหลัง {retentionDays}+ วัน
               </span>
             </div>
+            <p className="text-[11px] text-slate-300">
+              สำรองรายวันครบทั้งบุคลากร แผนก จุดพิกัด ตั้งค่า และรูปถ่ายลงเวลาทุกวันเวลาเที่ยงคืน มีจุดสำรองรายวันแล้ว{' '}
+              <strong className="text-white">{dbStatus?.dailyBackupCount || 0} วัน</strong> (รวม Snapshot ทั้งหมด {backups.length} ชุด)
+            </p>
+          </div>
 
-            <div className="space-y-2 text-xs text-slate-200">
-              <div className="flex items-start gap-2">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
-                <span>
-                  <strong>Atomic Safe-Write:</strong> บันทึกข้อมูลแบบอะตอมมิก ป้องกันไฟล์ฐานข้อมูลเสียหายแม้เกิดไฟดับหรือรีสตาร์ตเซิร์ฟเวอร์
-                </span>
-              </div>
-
-              <div className="flex items-start gap-2">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
-                <span>
-                  <strong>Automatic Rollback Mirror:</strong> สำรองไฟล์สำรองอัตโนมัติ (<code className="text-emerald-300 font-mono text-[10px]">database.backup.json</code>) ก่อนทุกการเขียน พร้อมกู้คืนอัตโนมัติ
-                </span>
-              </div>
-
-              <div className="flex items-start gap-2">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
-                <span>
-                  <strong>Disaster Recovery Snapshots:</strong> บันทึกจุด Snapshot ย้อนหลังอัตโนมัติในโฟลเดอร์ <code className="text-emerald-300 font-mono text-[10px]">data/backups/</code>
-                </span>
-              </div>
-
-              <div className="flex items-start gap-2">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
-                <span>
-                  <strong>Offline Queue Fallback:</strong> หากเครื่องผู้ใช้ไม่มีสัญญาณเน็ต ข้อมูลจะถูกเก็บในเครื่องอย่างปลอดภัย และซิงค์ขึ้นฐานข้อมูลกลางทันทีเมื่อต่อเน็ต
-                </span>
-              </div>
+          {/* Saved Backups List with 1-Click Restore & Download */}
+          <div className="border border-slate-200 rounded-2xl overflow-hidden">
+            <div className="bg-slate-50 px-4 py-2.5 border-b border-slate-200 flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                <HardDrive className="w-4 h-4 text-indigo-600" /> รายการจุดสำรองข้อมูล (Backup & Restore)
+              </span>
+              <label className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-[11px] font-semibold text-indigo-700 flex items-center gap-1 cursor-pointer">
+                <Upload className="w-3 h-3" /> กู้คืนจากไฟล์ .JSON
+                <input type="file" accept=".json,application/json" onChange={handleUploadRestoreJson} className="hidden" />
+              </label>
             </div>
 
-            {/* Storage Info Bar */}
-            <div className="pt-2 border-t border-white/10 flex flex-wrap items-center justify-between text-[11px] text-slate-400 gap-2">
-              <span>ขนาดไฟล์ฐานข้อมูล: <strong className="text-white">{dbStatus?.dbFileSizeFormatted || '16.2 KB'}</strong></span>
-              <span>ไฟล์สำรองในระบบ: <strong className="text-emerald-300">{dbStatus?.snapshotCount || 1} ชุด</strong></span>
+            <div className="max-h-48 overflow-y-auto divide-y divide-slate-100">
+              {backups.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-400">ยังไม่มีไฟล์สำรอง</div>
+              ) : (
+                backups.map((b) => (
+                  <div key={b.id} className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs hover:bg-slate-50">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                            b.type === 'daily'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : b.type === 'manual'
+                              ? 'bg-indigo-100 text-indigo-800'
+                              : 'bg-slate-100 text-slate-700'
+                          }`}
+                        >
+                          {b.type === 'daily' ? 'อัตโนมัติ 00:00' : b.type === 'manual' ? 'สำรองเอง' : 'Snapshot'}
+                        </span>
+                        <span className="font-mono font-semibold text-slate-800 truncate">{b.filename}</span>
+                      </div>
+                      <div className="text-[10px] text-slate-500 mt-0.5">
+                        {(b.sizeBytes / 1024).toFixed(1)} KB
+                        {b.counts ? ` • ${b.counts.users} ผู้ใช้, ${b.counts.attendance} ลงเวลา` : ''}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void api.downloadBackupSnapshotFile(b.filename)}
+                        className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold cursor-pointer"
+                        title="ดาวน์โหลด"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setUploadedSnapshot(null);
+                          setRestoreConfirmId(b.filename);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                      >
+                        <RotateCcw className="w-3 h-3" /> กู้คืน
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
             </div>
           </div>
 
-          {/* Cloud Firestore Integration Status Card (smart-time-ca6f9) */}
-          <div className="bg-gradient-to-r from-amber-500/10 via-emerald-500/10 to-indigo-500/10 p-4 rounded-2xl border border-emerald-300/60 shadow-xs space-y-2.5">
-            <div className="flex items-center justify-between">
+          {/* Cloud Firestore Card */}
+          <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-200 space-y-2">
+            <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <div className="p-2 bg-amber-500 text-white rounded-xl shadow-xs">
-                  <Server className="w-4 h-4" />
-                </div>
-                <div>
-                  <h4 className="text-xs font-bold text-slate-900 flex items-center gap-1.5 flex-wrap">
-                    <span>Google Cloud Firestore</span>
-                    {firebaseStatus?.quotaLimited ? (
-                      <span className="text-[10px] bg-amber-100 text-amber-800 font-bold px-2 py-0.5 rounded-full border border-amber-300">
-                        QUOTA COOLDOWN • CENTRAL DB ACTIVE
-                      </span>
-                    ) : firebaseStatus?.connected === false ? (
-                      <span className="text-[10px] bg-slate-100 text-slate-700 font-bold px-2 py-0.5 rounded-full border border-slate-300">
-                        LOCAL CENTRAL DB
-                      </span>
-                    ) : (
-                      <span className="text-[10px] bg-emerald-100 text-emerald-800 font-bold px-2 py-0.5 rounded-full border border-emerald-300 flex items-center gap-1">
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping"></span>
-                        ONLINE & CONNECTED
-                      </span>
-                    )}
-                  </h4>
-                  <p className="text-[10px] text-slate-500 font-mono mt-0.5">
-                    Project: <strong className="text-slate-800">smart-time-ca6f9</strong> • Database: <strong className="text-slate-800">ai-studio-smarttime-c0e0d0c3-6e74-4849-a586-d0b8bd0fbf47</strong>
-                  </p>
-                </div>
+                <Server className="w-4 h-4 text-amber-600" />
+                <span className="text-xs font-bold text-slate-900">Google Cloud Firestore (smart-time-ca6f9)</span>
               </div>
+              {firebaseStatus?.quotaLimited ? (
+                <span className="text-[10px] bg-amber-100 text-amber-800 font-bold px-2 py-0.5 rounded-full">
+                  QUOTA COOLDOWN • CENTRAL DB ACTIVE
+                </span>
+              ) : (
+                <span className="text-[10px] bg-emerald-100 text-emerald-800 font-bold px-2 py-0.5 rounded-full">
+                  CONNECTED
+                </span>
+              )}
             </div>
-
-            <p className="text-[11px] text-slate-600 leading-relaxed">
-              {firebaseStatus?.quotaLimited
-                ? 'ขณะนี้ Cloud Firestore ถึงขีดจำกัดโควตาฟรีประจำวัน ระบบทำงานผ่านฐานข้อมูลกลางบนเซิร์ฟเวอร์อย่างต่อเนื่อง 100% เพื่อป้องกันข้อมูลสูญหาย และจะซิงค์ขึ้น Cloud อัตโนมัติเมื่อโควตารีเซ็ต'
-                : 'เชื่อมต่อฐานข้อมูล Google Cloud Firestore และฐานข้อมูลกลางสำเร็จแล้ว ข้อมูลพนักงาน อาสาสมัคร จุดปฏิบัติงาน และประวัติการลงเวลาทั้งหมดถูกจัดเก็บอย่างปลอดภัย ป้องกันข้อมูลสูญหาย 100%'}
-            </p>
-
             <button
               type="button"
               onClick={handleCloudSync}
               disabled={isLoading}
-              className="w-full py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 transition cursor-pointer shadow-xs disabled:opacity-50"
+              className="w-full py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-              <span>ซิงค์ข้อมูลทั้งหมดเข้าสู่ Cloud Firestore เดี๋ยวนี้ (Force Cloud Sync)</span>
+              ซิงค์ข้อมูลเข้าสู่ Cloud Firestore (Force Sync)
             </button>
           </div>
 
           {/* Action Buttons */}
-          <div className="space-y-2 pt-1">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={handleFullSync}
-                disabled={isLoading}
-                className="py-2.5 px-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition cursor-pointer shadow-xs disabled:opacity-50"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-                <span>ซิงค์ข้อมูลและตรวจสอบทันที</span>
-              </button>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={handleFullSync}
+              disabled={isLoading}
+              className="py-2.5 px-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+              ซิงค์ข้อมูล & อัปเดตทันที
+            </button>
 
-              <button
-                type="button"
-                onClick={handleVerifyAndRepair}
-                disabled={isLoading}
-                className="py-2.5 px-3 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50"
-              >
-                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-                <span>ตรวจสอบโครงสร้างฐานข้อมูล</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={handleVerifyAndRepair}
+              disabled={isLoading}
+              className="py-2.5 px-3 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+              ตรวจสอบความสมบูรณ์ฐานข้อมูล
+            </button>
+          </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <button
-                type="button"
-                onClick={handleBackupToFirebaseAndDownloadJson}
-                disabled={isLoading}
-                className="py-2.5 px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition cursor-pointer shadow-2xs disabled:opacity-50"
-              >
-                <Download className="w-3.5 h-3.5 text-emerald-600" />
-                <span>สำรองข้อมูล (.json) ลง Firebase</span>
-              </button>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <button
+              type="button"
+              onClick={handleBackupToFirebaseAndDownloadJson}
+              disabled={isLoading}
+              className="py-2.5 px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <Download className="w-3.5 h-3.5 text-emerald-600" />
+              ดาวน์โหลดสำรอง (.json)
+            </button>
 
-              <button
-                type="button"
-                onClick={handleDownloadPDF}
-                disabled={isLoading}
-                className="py-2.5 px-3 bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition cursor-pointer shadow-2xs disabled:opacity-50"
-              >
-                <FileText className="w-3.5 h-3.5 text-rose-600" />
-                <span>ดาวน์โหลดรายงาน (.pdf)</span>
-              </button>
+            <button
+              type="button"
+              onClick={handleDownloadPDF}
+              disabled={isLoading}
+              className="py-2.5 px-3 bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <FileText className="w-3.5 h-3.5 text-rose-600" />
+              รายงาน PDF + QR
+            </button>
 
-              <button
-                type="button"
-                onClick={handleCreateSnapshot}
-                disabled={isLoading}
-                className="py-2.5 px-3 bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50"
-              >
-                <HardDrive className="w-3.5 h-3.5 text-indigo-600" />
-                <span>สร้าง Snapshot สำรอง</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={handleCreateSnapshot}
+              disabled={isLoading}
+              className="py-2.5 px-3 bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <HardDrive className="w-3.5 h-3.5 text-indigo-600" />
+              สร้าง Backup ทันที
+            </button>
           </div>
         </div>
 
         {/* Footer */}
-        <div className="p-3 bg-slate-50 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 shrink-0">
+        <div className="p-3 bg-slate-50 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500 shrink-0">
           <span className="flex items-center gap-1">
             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-            ข้อมูลปลอดภัย ซิงค์ตรงกับฐานข้อมูลกลางเดียวกันทุกเครื่อง
+            สำรองอัตโนมัติ 00:00 น. • เก็บย้อนหลัง {retentionDays}+ วัน
           </span>
           <button
             type="button"
             onClick={onClose}
-            className="px-3 py-1 bg-white hover:bg-slate-100 text-slate-700 font-medium rounded-lg border border-slate-200 text-xs transition cursor-pointer"
+            className="px-3 py-1 bg-white hover:bg-slate-100 text-slate-700 font-medium rounded-lg border border-slate-200 text-xs cursor-pointer"
           >
             ปิด
           </button>

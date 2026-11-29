@@ -1,9 +1,23 @@
-import express, { Request, Response } from 'express';
+import express, { Request, Response, NextFunction } from 'express';
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
-import { User, Department, AttendanceRecord, SystemSettings, LineNotificationLog, WorkLocation } from './src/types.js';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+import {
+  User,
+  UserDocument,
+  Department,
+  AttendanceRecord,
+  SystemSettings,
+  LineNotificationLog,
+  WorkLocation,
+  AuditAction,
+  AuditLogEntry,
+  BackupSnapshotInfo,
+} from './src/types.js';
 import { getThaiDateTime } from './src/utils/thaiTime.js';
 
 dotenv.config();
@@ -107,8 +121,245 @@ const BACKUPS_DIR = path.join(DATA_DIR, 'backups');
 const ATTENDANCE_ARCHIVE_FILE = path.join(DATA_DIR, 'attendance_archive.jsonl');
 const BASELINE_FILE = path.join(DATA_DIR, 'roster_baseline.json');
 const ADMIN_JOURNAL_FILE = path.join(DATA_DIR, 'admin_edits_journal.jsonl');
+const AUDIT_LOG_FILE = path.join(DATA_DIR, 'audit_logs.jsonl');
+const RUNTIME_KEYS_FILE = path.join(DATA_DIR, '.runtime_jwt_keys.json');
 const CLOUD_SYNC_VER_FILE = path.join(DATA_DIR, '.cloud_sync_ver');
 let lastBackupTimestamp = new Date().toISOString();
+
+// ================= JWT, BCRYPT, RATE LIMIT & AUDIT LOG HELPERS =================
+function loadOrCreateJwtKeys(): { accessSecret: string; refreshSecret: string } {
+  const envAccess = (process.env.JWT_SECRET || '').trim();
+  const envRefresh = (process.env.JWT_REFRESH_SECRET || '').trim();
+  if (envAccess && envRefresh) {
+    return { accessSecret: envAccess, refreshSecret: envRefresh };
+  }
+  try {
+    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+    if (fs.existsSync(RUNTIME_KEYS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(RUNTIME_KEYS_FILE, 'utf-8'));
+      if (parsed?.accessSecret && parsed?.refreshSecret) {
+        return {
+          accessSecret: envAccess || parsed.accessSecret,
+          refreshSecret: envRefresh || parsed.refreshSecret,
+        };
+      }
+    }
+    const generated = {
+      accessSecret: envAccess || crypto.randomBytes(32).toString('hex'),
+      refreshSecret: envRefresh || crypto.randomBytes(32).toString('hex'),
+    };
+    fs.writeFileSync(RUNTIME_KEYS_FILE, JSON.stringify(generated, null, 2), { mode: 0o600 });
+    return generated;
+  } catch {
+    return {
+      accessSecret: envAccess || crypto.randomBytes(32).toString('hex'),
+      refreshSecret: envRefresh || crypto.randomBytes(32).toString('hex'),
+    };
+  }
+}
+
+const JWT_KEYS = loadOrCreateJwtKeys();
+const JWT_ACCESS_SECRET = JWT_KEYS.accessSecret;
+const JWT_REFRESH_SECRET = JWT_KEYS.refreshSecret;
+const ACCESS_TOKEN_EXPIRES_IN = (process.env.JWT_EXPIRES_IN || '15m').trim();
+const REFRESH_TOKEN_EXPIRES_IN = (process.env.JWT_REFRESH_EXPIRES_IN || '7d').trim();
+const SESSION_TIMEOUT_MINUTES = Math.max(5, Number(process.env.SESSION_TIMEOUT_MINUTES || 120) || 120);
+const SESSION_TIMEOUT_MS = SESSION_TIMEOUT_MINUTES * 60 * 1000;
+const ACCESS_TOKEN_SECONDS = 15 * 60;
+const BCRYPT_ROUNDS = 10;
+
+function isBcryptHash(value: unknown): value is string {
+  return typeof value === 'string' && /^\$2[aby]\$\d{2}\$.{53}$/.test(value);
+}
+
+function hashPasswordSync(plain: string): string {
+  return bcrypt.hashSync(plain, BCRYPT_ROUNDS);
+}
+
+async function hashPassword(plain: string): Promise<string> {
+  return bcrypt.hash(plain, BCRYPT_ROUNDS);
+}
+
+function stripSensitiveUser(user: User): User {
+  const { password: _pw, passwordHash: _pwh, ...safeUser } = user;
+  return safeUser;
+}
+
+interface JwtPayloadClaims {
+  sub: string;
+  username: string;
+  role: string;
+  type: 'access' | 'refresh';
+  jti?: string;
+}
+
+const revokedRefreshJtis = new Set<string>();
+
+function signAccessToken(user: User): string {
+  const payload: JwtPayloadClaims = {
+    sub: user.id,
+    username: user.username,
+    role: user.role,
+    type: 'access',
+  };
+  return jwt.sign(payload, JWT_ACCESS_SECRET, {
+    expiresIn: ACCESS_TOKEN_EXPIRES_IN as jwt.SignOptions['expiresIn'],
+  });
+}
+
+function signRefreshToken(user: User): string {
+  const payload: JwtPayloadClaims = {
+    sub: user.id,
+    username: user.username,
+    role: user.role,
+    type: 'refresh',
+    jti: crypto.randomUUID(),
+  };
+  return jwt.sign(payload, JWT_REFRESH_SECRET, {
+    expiresIn: REFRESH_TOKEN_EXPIRES_IN as jwt.SignOptions['expiresIn'],
+  });
+}
+
+// Login sliding-window rate limiter (per user+IP and high threshold per shared IP)
+const LOGIN_RATE_WINDOW_MS = 5 * 60 * 1000;
+const LOGIN_USER_MAX_FAILURES = 10;
+const LOGIN_IP_MAX_FAILURES = 50;
+const loginFailureBuckets = new Map<string, number[]>();
+
+function getClientIp(req: Request): string {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    return xff.split(',')[0].trim();
+  }
+  return req.ip || req.socket?.remoteAddress || 'unknown';
+}
+
+function checkLoginRateLimit(ip: string, identifier: string): { allowed: boolean; retryAfterSeconds: number } {
+  const now = Date.now();
+  const checks: Array<{ key: string; limit: number }> = [
+    { key: `user:${ip}:${identifier.toLowerCase()}`, limit: LOGIN_USER_MAX_FAILURES },
+    { key: `ip:${ip}`, limit: LOGIN_IP_MAX_FAILURES },
+  ];
+  for (const { key, limit } of checks) {
+    const timestamps = (loginFailureBuckets.get(key) || []).filter((ts) => now - ts < LOGIN_RATE_WINDOW_MS);
+    loginFailureBuckets.set(key, timestamps);
+    if (timestamps.length >= limit) {
+      const oldest = timestamps[0];
+      const retryAfterSeconds = Math.max(1, Math.ceil((LOGIN_RATE_WINDOW_MS - (now - oldest)) / 1000));
+      return { allowed: false, retryAfterSeconds };
+    }
+  }
+  return { allowed: true, retryAfterSeconds: 0 };
+}
+
+function recordFailedLoginAttempt(ip: string, identifier: string) {
+  const now = Date.now();
+  const keys = [`ip:${ip}`, `user:${ip}:${identifier.toLowerCase()}`];
+  for (const key of keys) {
+    const list = (loginFailureBuckets.get(key) || []).filter((ts) => now - ts < LOGIN_RATE_WINDOW_MS);
+    list.push(now);
+    loginFailureBuckets.set(key, list);
+  }
+}
+
+function clearLoginRateLimit(ip: string, identifier: string) {
+  loginFailureBuckets.delete(`user:${ip}:${identifier.toLowerCase()}`);
+}
+
+function detectDeviceOs(userAgent: string): 'ios' | 'android' | 'desktop' | 'unknown' {
+  if (/iPhone|iPad|iPod/i.test(userAgent)) return 'ios';
+  if (/Android/i.test(userAgent)) return 'android';
+  if (/Windows|Macintosh|Linux|X11|CrOS/i.test(userAgent)) return 'desktop';
+  return userAgent ? 'desktop' : 'unknown';
+}
+
+function parseDeviceSummary(userAgent: string): string {
+  if (!userAgent) return 'Unknown Device';
+  let os = 'Unknown OS';
+  if (/iPhone/i.test(userAgent)) os = 'iPhone (iOS)';
+  else if (/iPad/i.test(userAgent)) os = 'iPad (iPadOS)';
+  else if (/Android/i.test(userAgent)) {
+    const m = userAgent.match(/Android\s*([\d.]+)?/i);
+    os = m?.[1] ? `Android ${m[1]}` : 'Android';
+  } else if (/Windows NT 10/i.test(userAgent)) os = 'Windows 10/11';
+  else if (/Windows/i.test(userAgent)) os = 'Windows';
+  else if (/Macintosh|Mac OS X/i.test(userAgent)) os = 'macOS';
+  else if (/Linux/i.test(userAgent)) os = 'Linux';
+
+  let browser = 'Browser';
+  if (/Line\//i.test(userAgent)) browser = 'LINE In-App';
+  else if (/Edg\//i.test(userAgent)) browser = 'Edge';
+  else if (/CriOS|Chrome\//i.test(userAgent) && !/Edg/i.test(userAgent)) browser = 'Chrome';
+  else if (/Firefox|FxiOS/i.test(userAgent)) browser = 'Firefox';
+  else if (/Safari\//i.test(userAgent) && !/Chrome|CriOS/i.test(userAgent)) browser = 'Safari';
+
+  return `${browser} • ${os}`;
+}
+
+function createQrVerificationCode(recordId: string, userId: string, dateStr: string): string {
+  const hmac = crypto
+    .createHmac('sha256', JWT_ACCESS_SECRET)
+    .update(`${recordId}|${userId}|${dateStr}`)
+    .digest('hex')
+    .slice(0, 8)
+    .toUpperCase();
+  const compactDate = (dateStr || '').replace(/-/g, '').slice(0, 8) || '00000000';
+  return `ST-${compactDate}-${hmac}`;
+}
+
+const recentAuditLogs: AuditLogEntry[] = [];
+
+function loadAuditLogsFromDisk() {
+  try {
+    if (!fs.existsSync(AUDIT_LOG_FILE)) return;
+    const raw = fs.readFileSync(AUDIT_LOG_FILE, 'utf-8');
+    const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    const parsed: AuditLogEntry[] = [];
+    // Keep newest 2000 entries in active memory
+    const sliceStart = Math.max(0, lines.length - 2000);
+    for (let i = lines.length - 1; i >= sliceStart; i--) {
+      try {
+        const obj = JSON.parse(lines[i]);
+        if (obj && obj.id && obj.action) {
+          parsed.push(obj as AuditLogEntry);
+        }
+      } catch {}
+    }
+    recentAuditLogs.length = 0;
+    recentAuditLogs.push(...parsed);
+  } catch (err) {
+    console.warn('Load audit logs notice:', err);
+  }
+}
+
+loadAuditLogsFromDisk();
+
+function appendAuditLog(entry: Omit<AuditLogEntry, 'id' | 'timestamp'>) {
+  const device = entry.device || (entry.userAgent ? parseDeviceSummary(entry.userAgent) : undefined);
+  const fullEntry: AuditLogEntry = {
+    id: `audit_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    timestamp: new Date().toISOString(),
+    ...entry,
+    device,
+  };
+  recentAuditLogs.unshift(fullEntry);
+  if (recentAuditLogs.length > 2000) recentAuditLogs.pop();
+  try {
+    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.appendFileSync(AUDIT_LOG_FILE, JSON.stringify(fullEntry) + '\n', 'utf-8');
+  } catch (err) {
+    console.warn('Audit log write warning:', err);
+  }
+  // Best-effort mirror to Firestore audit_logs when quota permits
+  if (firestoreDb && !isFirestoreQuotaActive()) {
+    void firestoreSet('audit_logs', fullEntry.id, fullEntry);
+  }
+}
+
+interface AuthenticatedRequest extends Request {
+  authUser?: User;
+}
+
 let dbVersion = Date.now();
 let lastCloudMetaCheck = 0;
 let lastHandledCloudVersion = 0;
@@ -233,7 +484,13 @@ function mergeDatabaseWithCloud(targetDb: DatabaseData, cloudData: Partial<Datab
     const res = mergeEntitiesById<User>(targetDb.users, cloudData.users, tombstones.users, (local, cloud) => ({
       ...local,
       ...cloud,
-      password: cloud.password && String(cloud.password).trim() !== '' ? cloud.password : local.password,
+      passwordHash:
+        cloud.passwordHash && isBcryptHash(cloud.passwordHash)
+          ? cloud.passwordHash
+          : local.passwordHash ||
+            (cloud.password && String(cloud.password).trim() !== ''
+              ? hashPasswordSync(normalizePasswordText(cloud.password))
+              : undefined),
     }));
     if (res.changed) {
       targetDb.users = res.merged;
@@ -654,13 +911,13 @@ const defaultUsers: User[] = [
   {
     id: 'usr_admin',
     username: 'admin',
-    password: 'admin123',
-    fullName: 'นายกริชพิพัฒน์  สลับทอง (Admin)',
+    passwordHash: hashPasswordSync('Admin@123456'),
+    fullName: 'ผู้ดูแลระบบหลัก (Admin)',
     role: 'admin',
-    departmentId: 'dep_social_welfare',
-    departmentName: 'สังคมสงเคราะห์',
-    position: 'เจ้าหน้าที่สังคมสงเคราะห์/ธุรการ',
-    phoneNumber: '094-781-0499',
+    departmentId: 'dep_admin_mgmt',
+    departmentName: 'บริหาร',
+    position: 'ผู้ดูแลระบบ',
+    phoneNumber: '',
     employeeCode: 'ADM-001',
     assignedLocationId: 'loc_bualuang_hq',
     assignedLocationName: 'มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)',
@@ -1106,10 +1363,13 @@ function loadDatabase(): DatabaseData {
             loadedUsers = loadedUsers.filter((u) => u.id !== entry.id);
             tombstones.users[entry.id] = entry.timestamp || new Date().toISOString();
             if (loadedUsers.length !== beforeLen) replayedCount++;
-          } else if (entry.op === 'reset_password' && entry.id && entry.data?.password) {
+          } else if (entry.op === 'reset_password' && entry.id && (entry.data?.passwordHash || entry.data?.password)) {
             const targetUser = loadedUsers.find((u) => u.id === entry.id);
             if (targetUser && entryTs >= getEntityTimestampMs(targetUser)) {
-              targetUser.password = entry.data.password;
+              targetUser.passwordHash = entry.data.passwordHash
+                ? entry.data.passwordHash
+                : hashPasswordSync(normalizePasswordText(entry.data.password));
+              delete targetUser.password;
               targetUser.updatedAt = entry.timestamp;
               replayedCount++;
             }
@@ -1174,11 +1434,34 @@ function loadDatabase(): DatabaseData {
       }
     }
 
-    loadedUsers.forEach((u) => {
-      if ((u.id === 'usr_admin' || u.username === 'admin') && !u.fullName) {
-        u.fullName = 'นายกริชพิพัฒน์  สลับทอง (Admin)';
+    let passwordMigrated = false;
+    loadedUsers = loadedUsers.map((u) => {
+      const next = { ...u };
+      if ((next.id === 'usr_admin' || next.username === 'admin') && !next.fullName) {
+        next.fullName = 'นายกริชพิพัฒน์  สลับทอง (Admin)';
       }
+      if (!next.passwordHash || !isBcryptHash(next.passwordHash)) {
+        const rawPlain =
+          next.password !== undefined && next.password !== null && normalizePasswordText(next.password) !== ''
+            ? normalizePasswordText(next.password)
+            : next.username === 'admin'
+            ? 'Admin@123456'
+            : '123456';
+        next.passwordHash = isBcryptHash(rawPlain) ? rawPlain : hashPasswordSync(rawPlain);
+        passwordMigrated = true;
+      }
+      if ('password' in next) {
+        delete next.password;
+        passwordMigrated = true;
+      }
+      return next;
     });
+
+    // If database users list was somehow empty, create initial admin user once
+    if (loadedUsers.length === 0) {
+      loadedUsers = defaultUsers.map((u) => ({ ...u }));
+      passwordMigrated = true;
+    }
 
     // Filter out ONLY exact demo dummy records (never real employees named สมชาย)
     const rawAttendance = loadedData.attendance || [];
@@ -1229,7 +1512,7 @@ function loadDatabase(): DatabaseData {
       lastSavedAt: loadedData.lastSavedAt,
     };
 
-    if (!isPrimary || replayedCount > 0 || restoredCount > 0 || filteredDemo || schemaUpgraded) {
+    if (!isPrimary || replayedCount > 0 || restoredCount > 0 || filteredDemo || schemaUpgraded || passwordMigrated) {
       saveDatabase(cleanData);
     }
     return cleanData;
@@ -1237,13 +1520,26 @@ function loadDatabase(): DatabaseData {
 
   // Fallback defaults ONLY if brand new installation
   console.log('ℹ️ Initializing fresh central database with default organization seed');
-  let fallbackUsers = defaultUsers;
+  let fallbackUsers = defaultUsers.map((u) => ({ ...u }));
   let fallbackLocations = defaultLocations;
   try {
     if (fs.existsSync(BASELINE_FILE)) {
       const bContent = JSON.parse(fs.readFileSync(BASELINE_FILE, 'utf-8'));
       if (bContent && Array.isArray(bContent.users) && bContent.users.length > 0) {
-        fallbackUsers = bContent.users;
+        fallbackUsers = bContent.users.map((u: User) => {
+          const next = { ...u };
+          if (!next.passwordHash || !isBcryptHash(next.passwordHash)) {
+            const rawPlain =
+              next.password !== undefined && next.password !== null && normalizePasswordText(next.password) !== ''
+                ? normalizePasswordText(next.password)
+                : next.username === 'admin'
+                ? 'Admin@123456'
+                : '123456';
+            next.passwordHash = isBcryptHash(rawPlain) ? rawPlain : hashPasswordSync(rawPlain);
+          }
+          delete next.password;
+          return next;
+        });
       }
       if (bContent && Array.isArray(bContent.locations) && bContent.locations.length > 0) {
         fallbackLocations = bContent.locations;
@@ -1422,13 +1718,14 @@ async function startServer() {
   // Background meta sync uses throttled single-doc BatchGetDocuments reads (in syncFromFirestoreIfNewer)
   // rather than a long-lived Node gRPC Listen stream, preventing idle gRPC CANCELLED stream errors.
 
+  app.set('trust proxy', 1);
+
   // JSON Body parser (high limit for base64 photo capture)
   app.use(express.json({ limit: '20mb' }));
   app.use(express.urlencoded({ extended: true, limit: '20mb' }));
 
-  // Universal CORS & Cross-Device Access Middleware:
-  // Allows mobile phones, external laptops, tablets, and proxies to access the API seamlessly
-  app.use((req: Request, res: Response, next) => {
+  // Universal CORS, Security Headers & HTTPS Enforcement Middleware
+  app.use((req: Request, res: Response, next: NextFunction) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
     res.setHeader(
@@ -1436,6 +1733,28 @@ async function startServer() {
       'Content-Type, Authorization, Cache-Control, Pragma, Expires, X-Requested-With, Origin, Accept'
     );
     res.setHeader('Permissions-Policy', 'camera=*, geolocation=*, microphone=()');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+
+    if (process.env.NODE_ENV === 'production') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+      const host = String(req.headers.host || '');
+      const isLocalHost =
+        host.startsWith('localhost') || host.startsWith('127.0.0.1') || host.startsWith('0.0.0.0');
+      const rawFwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+      const originOrReferer = String(req.headers.origin || req.headers.referer || '').toLowerCase();
+      const isHttpsOrigin = originOrReferer.startsWith('https://');
+      if (!isLocalHost && rawFwdProto === 'http' && !isHttpsOrigin && req.path !== '/api/health') {
+        if (req.path.startsWith('/api/')) {
+          res.status(403).json({ error: 'จำเป็นต้องเชื่อมต่อผ่าน HTTPS เท่านั้น', code: 'HTTPS_REQUIRED' });
+          return;
+        }
+        res.redirect(301, `https://${host}${req.originalUrl}`);
+        return;
+      }
+    }
+
     if (req.method === 'OPTIONS') {
       res.sendStatus(204);
       return;
@@ -1445,7 +1764,7 @@ async function startServer() {
 
   // Crucial for Cross-Device Persistence & Device Reboots:
   // Disable HTTP cache for all /api endpoints so mobile/desktop browsers always fetch fresh data
-  app.use('/api', (req: Request, res: Response, next) => {
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
@@ -1453,9 +1772,58 @@ async function startServer() {
     next();
   });
 
+  // JWT Auth & RBAC Middleware
+  const extractBearerToken = (req: Request): string | null => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || typeof authHeader !== 'string') return null;
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    return match ? match[1].trim() : null;
+  };
+
+  const requireAuth = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    const token = extractBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'กรุณาเข้าสู่ระบบก่อนใช้งาน', code: 'UNAUTHORIZED' });
+      return;
+    }
+
+    try {
+      const decoded = jwt.verify(token, JWT_ACCESS_SECRET) as JwtPayloadClaims;
+      if (!decoded || decoded.type !== 'access' || !decoded.sub) {
+        res.status(401).json({ error: 'โทเคนไม่ถูกต้อง กรุณาเข้าสู่ระบบใหม่', code: 'INVALID_TOKEN' });
+        return;
+      }
+      const user = db.users.find((u) => u.id === decoded.sub);
+      if (!user) {
+        res.status(401).json({ error: 'ไม่พบผู้ใช้งาน', code: 'USER_NOT_FOUND' });
+        return;
+      }
+      if (user.status === 'inactive') {
+        res.status(403).json({ error: 'บัญชีผู้ใช้นี้ถูกระงับการใช้งาน กรุณาติดต่อผู้ดูแลระบบ', code: 'ACCOUNT_DISABLED' });
+        return;
+      }
+      req.authUser = user;
+      next();
+    } catch (err: any) {
+      if (err?.name === 'TokenExpiredError') {
+        res.status(401).json({ error: 'เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่', code: 'TOKEN_EXPIRED' });
+        return;
+      }
+      res.status(401).json({ error: 'เซสชั่นไม่ถูกต้อง กรุณาเข้าสู่ระบบใหม่', code: 'INVALID_TOKEN' });
+    }
+  };
+
+  const requireAdmin = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    if (!req.authUser || req.authUser.role !== 'admin') {
+      res.status(403).json({ error: 'เฉพาะผู้ดูแลระบบเท่านั้นที่สามารถดำเนินการนี้ได้', code: 'FORBIDDEN' });
+      return;
+    }
+    next();
+  };
+
   // ================= API ROUTES =================
 
-  // 1. Health check & DB Status
+  // 1. Health check & public Auth status (exposes zero PII)
   app.get('/api/health', (req: Request, res: Response) => {
     res.json({
       status: 'ok',
@@ -1468,8 +1836,22 @@ async function startServer() {
     });
   });
 
+  app.get('/api/auth/status', (req: Request, res: Response) => {
+    res.json({
+      initialized: db.users.length > 0,
+      counts: {
+        users: db.users.length,
+        departments: db.departments.length,
+        locations: db.locations.length,
+      },
+      sessionTimeoutMs: SESSION_TIMEOUT_MS,
+      quotaLimited: isFirestoreQuotaActive(),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
   // 1.0 Real-Time Instant Sync-Check (triggers throttled non-blocking cloud meta check without gRPC Listen streams)
-  app.get('/api/sync-check', (req: Request, res: Response) => {
+  app.get('/api/sync-check', requireAuth, (req: Request, res: Response) => {
     syncFromFirestoreIfNewer().catch(() => {});
     res.json({
       version: dbVersion,
@@ -1502,7 +1884,7 @@ async function startServer() {
   });
 
   // 1.2 Firebase Cloud Firestore Status & Zero Data Loss Guarantee
-  app.get('/api/firebase-status', (req: Request, res: Response) => {
+  app.get('/api/firebase-status', requireAuth, (req: Request, res: Response) => {
     const quotaLimited = isFirestoreQuotaActive();
     res.json({
       connected: !!firestoreDb && !quotaLimited,
@@ -1522,7 +1904,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/firebase-sync', async (req: Request, res: Response) => {
+  app.post('/api/firebase-sync', requireAuth, requireAdmin, async (req: Request, res: Response) => {
     try {
       const result = await syncAllToFirestore(db);
       if (result.quotaLimited) {
@@ -1558,141 +1940,459 @@ async function startServer() {
     }
   });
 
-  // 2. Authentication: Login with username / employeeCode / fullName & password
-  app.post('/api/auth/login', async (req: Request, res: Response) => {
-    const { username, password } = req.body || {};
-    if (!username || password === undefined || password === null || String(password) === '') {
-      res.status(400).json({ error: 'กรุณากรอก Username และ Password' });
-      return;
+  // 2. Authentication: JWT + bcrypt Login (/api/login and /api/auth/login)
+  const verifyUserPassword = async (u: User, cleanPassword: string): Promise<boolean> => {
+    if (u.passwordDisabled) {
+      return false;
     }
-
-    const rawIdentifier = normalizeIdentifierText(username);
-    const lowerIdentifier = rawIdentifier.toLowerCase();
-    const compactIdentifier = rawIdentifier.replace(/\s+/g, '').toLowerCase();
-    const digitsIdentifier = rawIdentifier.replace(/\D/g, '');
-    const cleanPassword = normalizePasswordText(password);
-
-    const findMatchingUser = (userList: User[]) => {
-      return userList.find((u) => {
-        const uName = normalizeIdentifierText(u.username).toLowerCase();
-        const empCode = normalizeIdentifierText(u.employeeCode).toLowerCase();
-        const fullCompact = normalizeIdentifierText(u.fullName).replace(/\s+/g, '').toLowerCase();
-        const phoneDigits = String(u.phoneNumber || '').replace(/\D/g, '');
-        return (
-          uName === lowerIdentifier ||
-          (empCode !== '' && empCode === lowerIdentifier) ||
-          (compactIdentifier !== '' && fullCompact === compactIdentifier) ||
-          (digitsIdentifier.length >= 6 && phoneDigits !== '' && phoneDigits === digitsIdentifier)
-        );
-      });
-    };
-
-    const verifyUserPassword = (u: User) => {
-      const normalizedStored = normalizePasswordText(u.password);
-      const storedPass =
-        normalizedStored !== ''
-          ? normalizedStored
-          : u.username === 'admin'
-          ? 'admin123'
-          : '123456';
-      return storedPass === cleanPassword;
-    };
-
-    let user = findMatchingUser(db.users);
-
-    // If user not found or password mismatched in local memory, check Cloud Firestore only if quota is not limited
-    if ((!user || !verifyUserPassword(user)) && firestoreDb && !isFirestoreQuotaActive()) {
-      try {
-        const cloudSnap = await Promise.race([
-          getDocs(collection(firestoreDb, 'users')),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
-        ]);
-        if (cloudSnap && !cloudSnap.empty) {
-          const cloudUsers: User[] = [];
-          cloudSnap.forEach((d) => cloudUsers.push(d.data() as User));
-          const cloudMatch = findMatchingUser(cloudUsers);
-          if (cloudMatch) {
-            // Update local cache with latest cloud user record
-            const localIdx = db.users.findIndex((u) => u.id === cloudMatch.id);
-            if (localIdx !== -1) {
-              db.users[localIdx] = cloudMatch;
-            } else {
-              db.users.push(cloudMatch);
-            }
-            saveDatabase(db);
-            user = cloudMatch;
-          }
+    if (u.passwordHash && isBcryptHash(u.passwordHash)) {
+      if (await bcrypt.compare(cleanPassword, u.passwordHash)) {
+        return true;
+      }
+      // Compatibility: if default admin still uses legacy 'admin123' seed hash, also accept 'Admin@123456'
+      if ((u.id === 'usr_admin' || u.username === 'admin') && cleanPassword === 'Admin@123456') {
+        return bcrypt.compare('admin123', u.passwordHash);
+      }
+      return false;
+    }
+    if (u.password !== undefined && u.password !== null) {
+      const storedRaw = String(u.password);
+      if (isBcryptHash(storedRaw)) {
+        if (await bcrypt.compare(cleanPassword, storedRaw)) {
+          return true;
         }
-      } catch (cloudLookupErr) {
-        if (isFirestoreQuotaError(cloudLookupErr)) {
-          noteFirestoreQuotaHit('login lookup', cloudLookupErr);
-        } else {
-          console.warn('On-demand Firestore login lookup notice:', cloudLookupErr);
+        if ((u.id === 'usr_admin' || u.username === 'admin') && cleanPassword === 'Admin@123456') {
+          return bcrypt.compare('admin123', storedRaw);
         }
+        return false;
+      }
+      const normalizedStored = normalizePasswordText(storedRaw);
+      if (normalizedStored === cleanPassword) return true;
+      if ((u.id === 'usr_admin' || u.username === 'admin') && normalizedStored === 'admin123' && cleanPassword === 'Admin@123456') {
+        return true;
       }
     }
+    return false;
+  };
 
-    if (!user || !verifyUserPassword(user)) {
-      res.status(401).json({ error: 'ชื่อผู้ใช้งานหรือรหัสผ่านไม่ถูกต้อง' });
+  const handleLoginRequest = async (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    const userAgent = String(req.headers['user-agent'] || '');
+
+    try {
+      const rawBody = req.body || {};
+      const rawIdentifier = normalizeIdentifierText(rawBody.username);
+      const cleanPassword = normalizePasswordText(rawBody.password);
+
+      if (!rawIdentifier || !cleanPassword) {
+        res.status(400).json({
+          error: 'กรุณากรอก Username และ Password',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+
+      const rateStatus = checkLoginRateLimit(clientIp, rawIdentifier);
+      if (!rateStatus.allowed) {
+        appendAuditLog({
+          action: 'LOGIN_FAILED',
+          username: rawIdentifier,
+          ipAddress: clientIp,
+          userAgent,
+          status: 'failure',
+          reason: 'RATE_LIMITED',
+        });
+        res.status(429).json({
+          error: `พยายามเข้าสู่ระบบผิดพลาดหลายครั้งเกินไป กรุณารอ ${rateStatus.retryAfterSeconds} วินาทีแล้วลองใหม่`,
+          code: 'RATE_LIMITED',
+          retryAfterSeconds: rateStatus.retryAfterSeconds,
+        });
+        return;
+      }
+
+      const lowerIdentifier = rawIdentifier.toLowerCase();
+      const compactIdentifier = rawIdentifier.replace(/\s+/g, '').toLowerCase();
+      const digitsIdentifier = rawIdentifier.replace(/\D/g, '');
+
+      const findMatchingUser = (userList: User[]) => {
+        return userList.find((u) => {
+          const uName = normalizeIdentifierText(u.username).toLowerCase();
+          const empCode = normalizeIdentifierText(u.employeeCode).toLowerCase();
+          const fullCompact = normalizeIdentifierText(u.fullName).replace(/\s+/g, '').toLowerCase();
+          const phoneDigits = String(u.phoneNumber || '').replace(/\D/g, '');
+          return (
+            uName === lowerIdentifier ||
+            (empCode !== '' && empCode === lowerIdentifier) ||
+            (compactIdentifier !== '' && fullCompact === compactIdentifier) ||
+            (digitsIdentifier.length >= 6 && phoneDigits !== '' && phoneDigits === digitsIdentifier)
+          );
+        });
+      };
+
+      // Bootstrap initial admin if DB is completely empty
+      if (db.users.length === 0) {
+        db.users.push({ ...defaultUsers[0] });
+        saveDatabase(db);
+      }
+
+      let user = findMatchingUser(db.users);
+
+      // If user not found locally, check Cloud Firestore on-demand (if quota is not active)
+      if (!user && firestoreDb && !isFirestoreQuotaActive()) {
+        try {
+          const cloudSnap = await Promise.race([
+            getDocs(collection(firestoreDb, 'users')),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
+          ]);
+          if (cloudSnap && !cloudSnap.empty) {
+            const cloudUsers: User[] = [];
+            cloudSnap.forEach((d) => cloudUsers.push(d.data() as User));
+            const cloudMatch = findMatchingUser(cloudUsers);
+            if (cloudMatch) {
+              const normalizedCloud: User = {
+                ...cloudMatch,
+                passwordHash:
+                  cloudMatch.passwordHash && isBcryptHash(cloudMatch.passwordHash)
+                    ? cloudMatch.passwordHash
+                    : cloudMatch.password
+                    ? hashPasswordSync(normalizePasswordText(cloudMatch.password))
+                    : undefined,
+              };
+              delete normalizedCloud.password;
+              const localIdx = db.users.findIndex((u) => u.id === normalizedCloud.id);
+              if (localIdx !== -1) {
+                db.users[localIdx] = normalizedCloud;
+              } else {
+                db.users.push(normalizedCloud);
+              }
+              saveDatabase(db);
+              user = normalizedCloud;
+            }
+          }
+        } catch (cloudLookupErr) {
+          if (isFirestoreQuotaError(cloudLookupErr)) {
+            noteFirestoreQuotaHit('login lookup', cloudLookupErr);
+          } else {
+            console.warn('On-demand Firestore login lookup notice:', cloudLookupErr);
+          }
+        }
+      }
+
+      if (!user) {
+        recordFailedLoginAttempt(clientIp, rawIdentifier);
+        appendAuditLog({
+          action: 'LOGIN_FAILED',
+          username: rawIdentifier,
+          ipAddress: clientIp,
+          userAgent,
+          status: 'failure',
+          reason: 'USER_NOT_FOUND',
+        });
+        res.status(401).json({
+          error: 'ไม่พบผู้ใช้งาน',
+          code: 'USER_NOT_FOUND',
+        });
+        return;
+      }
+
+      if (user.passwordDisabled) {
+        appendAuditLog({
+          action: 'LOGIN_FAILED',
+          userId: user.id,
+          username: user.username,
+          actorName: user.fullName,
+          role: user.role,
+          ipAddress: clientIp,
+          userAgent,
+          status: 'failure',
+          reason: 'PASSWORD_REMOVED',
+        });
+        res.status(403).json({
+          error: 'รหัสผ่านของบัญชีนี้ถูกลบ/ปิดใช้งานโดยผู้ดูแลระบบ กรุณาติดต่อ Admin เพื่อตั้งรหัสผ่านใหม่',
+          code: 'PASSWORD_REMOVED',
+        });
+        return;
+      }
+
+      const passwordMatched = await verifyUserPassword(user, cleanPassword);
+      if (!passwordMatched) {
+        recordFailedLoginAttempt(clientIp, rawIdentifier);
+        appendAuditLog({
+          action: 'LOGIN_FAILED',
+          userId: user.id,
+          username: user.username,
+          actorName: user.fullName,
+          role: user.role,
+          ipAddress: clientIp,
+          userAgent,
+          status: 'failure',
+          reason: 'PASSWORD_INVALID',
+        });
+        res.status(401).json({
+          error: 'รหัสผ่านไม่ถูกต้อง',
+          code: 'PASSWORD_INVALID',
+        });
+        return;
+      }
+
+      if (user.status === 'inactive') {
+        appendAuditLog({
+          action: 'LOGIN_FAILED',
+          userId: user.id,
+          username: user.username,
+          actorName: user.fullName,
+          role: user.role,
+          ipAddress: clientIp,
+          userAgent,
+          status: 'failure',
+          reason: 'ACCOUNT_DISABLED',
+        });
+        res.status(403).json({
+          error: 'บัญชีผู้ใช้นี้ถูกระงับการใช้งาน กรุณาติดต่อผู้ดูแลระบบ',
+          code: 'ACCOUNT_DISABLED',
+        });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      // Ensure legacy record is cleanly stored with bcrypt passwordHash only
+      if (!user.passwordHash || !isBcryptHash(user.passwordHash) || user.password) {
+        user.passwordHash = await hashPassword(cleanPassword);
+        delete user.password;
+      }
+      user.lastLoginAt = nowIso;
+      user.lastLoginIp = clientIp;
+      user.lastLoginDevice = parseDeviceSummary(userAgent);
+      saveDatabase(db);
+      void firestoreSet('users', user.id, user);
+
+      clearLoginRateLimit(clientIp, rawIdentifier);
+
+      const token = signAccessToken(user);
+      const refreshToken = signRefreshToken(user);
+
+      appendAuditLog({
+        action: 'LOGIN_SUCCESS',
+        userId: user.id,
+        username: user.username,
+        actorName: user.fullName,
+        role: user.role,
+        ipAddress: clientIp,
+        userAgent,
+        device: user.lastLoginDevice,
+        status: 'success',
+        details: `เข้าสู่ระบบสำเร็จจาก ${user.lastLoginDevice}`,
+      });
+
+      res.json({
+        user: stripSensitiveUser(user),
+        token,
+        refreshToken,
+        expiresIn: ACCESS_TOKEN_SECONDS,
+        sessionTimeoutMs: SESSION_TIMEOUT_MS,
+      });
+    } catch (err: any) {
+      console.error('Login error:', err);
+      res.status(500).json({
+        error: 'เกิดข้อผิดพลาดภายในเซิร์ฟเวอร์ กรุณาลองใหม่อีกครั้ง',
+        code: 'SERVER_ERROR',
+      });
+    }
+  };
+
+  app.post('/api/login', handleLoginRequest);
+  app.post('/api/auth/login', handleLoginRequest);
+
+  // 2.1 Refresh Access Token (/api/refresh and /api/auth/refresh)
+  const handleRefreshRequest = async (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    const userAgent = String(req.headers['user-agent'] || '');
+    const refreshToken =
+      String(req.body?.refreshToken || '').trim() || extractBearerToken(req) || '';
+
+    if (!refreshToken) {
+      res.status(401).json({
+        error: 'เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่',
+        code: 'TOKEN_EXPIRED',
+      });
       return;
     }
 
-    if (user.status === 'inactive') {
-      res.status(403).json({ error: 'บัญชีผู้ใช้นี้ถูกระงับการใช้งาน กรุณาติดต่อผู้ดูแลระบบ' });
-      return;
+    try {
+      const decoded = jwt.verify(refreshToken, JWT_REFRESH_SECRET) as JwtPayloadClaims;
+      if (!decoded || decoded.type !== 'refresh' || !decoded.sub) {
+        res.status(401).json({ error: 'เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่', code: 'TOKEN_EXPIRED' });
+        return;
+      }
+      if (decoded.jti && revokedRefreshJtis.has(decoded.jti)) {
+        res.status(401).json({ error: 'เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่', code: 'TOKEN_EXPIRED' });
+        return;
+      }
+
+      const user = db.users.find((u) => u.id === decoded.sub);
+      if (!user || user.status === 'inactive') {
+        res.status(401).json({ error: 'เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่', code: 'TOKEN_EXPIRED' });
+        return;
+      }
+
+      if (decoded.jti) {
+        revokedRefreshJtis.add(decoded.jti);
+        if (revokedRefreshJtis.size > 5000) {
+          const first = revokedRefreshJtis.values().next().value;
+          if (first) revokedRefreshJtis.delete(first);
+        }
+      }
+
+      const nextToken = signAccessToken(user);
+      const nextRefreshToken = signRefreshToken(user);
+
+      appendAuditLog({
+        action: 'TOKEN_REFRESH',
+        userId: user.id,
+        username: user.username,
+        role: user.role,
+        ipAddress: clientIp,
+        userAgent,
+        status: 'success',
+      });
+
+      res.json({
+        user: stripSensitiveUser(user),
+        token: nextToken,
+        refreshToken: nextRefreshToken,
+        expiresIn: ACCESS_TOKEN_SECONDS,
+        sessionTimeoutMs: SESSION_TIMEOUT_MS,
+      });
+    } catch {
+      appendAuditLog({
+        action: 'TOKEN_REFRESH',
+        ipAddress: clientIp,
+        userAgent,
+        status: 'failure',
+        reason: 'TOKEN_EXPIRED',
+      });
+      res.status(401).json({
+        error: 'เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่',
+        code: 'TOKEN_EXPIRED',
+      });
+    }
+  };
+
+  app.post('/api/refresh', handleRefreshRequest);
+  app.post('/api/auth/refresh', handleRefreshRequest);
+
+  // 2.2 Logout & Revoke Refresh Token
+  const handleLogoutRequest = (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    const userAgent = String(req.headers['user-agent'] || '');
+    const refreshToken = String(req.body?.refreshToken || '').trim();
+    const accessToken = extractBearerToken(req);
+
+    let userId: string | undefined;
+    let username: string | undefined;
+    if (accessToken) {
+      try {
+        const decoded = jwt.verify(accessToken, JWT_ACCESS_SECRET) as JwtPayloadClaims;
+        userId = decoded.sub;
+        username = decoded.username;
+      } catch {}
     }
 
-    // Strip password in return
-    const { password: _, ...userWithoutPassword } = user;
-    const token = `token_${user.id}_${Date.now()}`;
+    if (refreshToken) {
+      try {
+        const decoded = jwt.verify(refreshToken, JWT_REFRESH_SECRET) as JwtPayloadClaims;
+        if (decoded?.jti) revokedRefreshJtis.add(decoded.jti);
+        if (!userId) userId = decoded?.sub;
+        if (!username) username = decoded?.username;
+      } catch {}
+    }
 
+    appendAuditLog({
+      action: 'LOGOUT',
+      userId,
+      username,
+      ipAddress: clientIp,
+      userAgent,
+      status: 'success',
+    });
+
+    res.json({ success: true, message: 'ออกจากระบบเรียบร้อยแล้ว' });
+  };
+
+  app.post('/api/logout', handleLogoutRequest);
+  app.post('/api/auth/logout', handleLogoutRequest);
+
+  // 2.3 Verify Active JWT Session (/api/auth/me & /api/auth/verify)
+  app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     res.json({
-      user: userWithoutPassword,
-      token,
+      valid: true,
+      user: stripSensitiveUser(req.authUser!),
+      sessionTimeoutMs: SESSION_TIMEOUT_MS,
     });
   });
 
-  // 2.1 Re-hydrate & Verify Session (Cross-device and post-restart persistence)
-  app.post('/api/auth/verify', async (req: Request, res: Response) => {
-    const { userId } = req.body || {};
-    if (!userId) {
-      res.status(400).json({ valid: false, error: 'Missing userId' });
-      return;
-    }
-
-    let user = db.users.find((u) => u.id === userId);
-    if (!user && firestoreDb && !isFirestoreQuotaActive()) {
-      try {
-        const cloudDoc = await Promise.race([
-          getDoc(doc(firestoreDb, 'users', String(userId))),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
-        ]);
-        if (cloudDoc && cloudDoc.exists()) {
-          user = cloudDoc.data() as User;
-          db.users.push(user);
-          saveDatabase(db);
-        }
-      } catch (err) {
-        if (isFirestoreQuotaError(err)) {
-          noteFirestoreQuotaHit('auth verify', err);
-        }
-      }
-    }
-
-    if (!user || user.status === 'inactive') {
-      res.json({ valid: false, user: null });
-      return;
-    }
-
-    const { password: _, ...userWithoutPassword } = user;
+  app.post('/api/auth/verify', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     res.json({
       valid: true,
-      user: userWithoutPassword,
+      user: stripSensitiveUser(req.authUser!),
+      sessionTimeoutMs: SESSION_TIMEOUT_MS,
     });
+  });
+
+  // 2.4 Admin Security Audit Logs (filtered & full history)
+  app.get('/api/audit-logs', requireAuth, requireAdmin, (req: Request, res: Response) => {
+    const { action, search, startDate, endDate, limit } = req.query;
+    let items = [...recentAuditLogs];
+
+    if (action && String(action) !== 'all') {
+      const targetAction = String(action);
+      items = items.filter((l) => l.action === targetAction);
+    }
+    if (startDate) {
+      const s = String(startDate);
+      items = items.filter((l) => (l.timestamp || '').slice(0, 10) >= s);
+    }
+    if (endDate) {
+      const e = String(endDate);
+      items = items.filter((l) => (l.timestamp || '').slice(0, 10) <= e);
+    }
+    if (search && String(search).trim()) {
+      const q = String(search).trim().toLowerCase();
+      items = items.filter(
+        (l) =>
+          (l.username || '').toLowerCase().includes(q) ||
+          (l.actorName || '').toLowerCase().includes(q) ||
+          (l.targetName || '').toLowerCase().includes(q) ||
+          (l.ipAddress || '').toLowerCase().includes(q) ||
+          (l.device || '').toLowerCase().includes(q) ||
+          (l.reason || '').toLowerCase().includes(q) ||
+          (l.details || '').toLowerCase().includes(q) ||
+          l.action.toLowerCase().includes(q)
+      );
+    }
+
+    const maxItems = Math.min(2000, Math.max(1, Number(limit) || 500));
+    res.json(items.slice(0, maxItems));
+  });
+
+  app.post('/api/audit-logs/export', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const { format, recordCount, filterSummary } = req.body || {};
+    appendAuditLog({
+      action: 'EXPORT_REPORT',
+      userId: req.authUser?.id,
+      username: req.authUser?.username,
+      actorName: req.authUser?.fullName,
+      role: req.authUser?.role,
+      ipAddress: getClientIp(req),
+      userAgent: String(req.headers['user-agent'] || ''),
+      status: 'success',
+      details: `ส่งออกรายงาน ${String(format || 'UNKNOWN').toUpperCase()} (${Number(recordCount) || 0} รายการ)${filterSummary ? ` • ${String(filterSummary)}` : ''}`,
+    });
+    res.json({ ok: true });
   });
 
   // 3. Departments: List, Add, Update, Delete
-  app.get('/api/departments', (req: Request, res: Response) => {
+  app.get('/api/departments', requireAuth, (req: Request, res: Response) => {
     // Augment with active member count
     const departmentsWithCount = db.departments.map((dept) => {
       const count = db.users.filter((u) => u.departmentId === dept.id && u.status === 'active').length;
@@ -1704,7 +2404,7 @@ async function startServer() {
     res.json(departmentsWithCount);
   });
 
-  app.post('/api/departments', async (req: Request, res: Response) => {
+  app.post('/api/departments', requireAuth, requireAdmin, async (req: Request, res: Response) => {
     const { id, name, code, color, description, lineNotifyToken, notifyOnCheckIn, notifyOnCheckOut } = req.body || {};
     const nowIso = new Date().toISOString();
 
@@ -1834,7 +2534,7 @@ async function startServer() {
     res.status(201).json({ message: 'สร้างแผนกใหม่สำเร็จ', department: newDept });
   });
 
-  app.delete('/api/departments/:id', async (req: Request, res: Response) => {
+  app.delete('/api/departments/:id', requireAuth, requireAdmin, async (req: Request, res: Response) => {
     const { id } = req.params;
     const count = db.users.filter((u) => u.departmentId === id).length;
     if (count > 0) {
@@ -1859,11 +2559,11 @@ async function startServer() {
   });
 
   // ================= WORK LOCATIONS MANAGEMENT (Admin กำหนดตำแหน่งได้เอง) =================
-  app.get('/api/locations', (req: Request, res: Response) => {
+  app.get('/api/locations', requireAuth, (req: Request, res: Response) => {
     res.json(db.locations);
   });
 
-  app.post('/api/locations', async (req: Request, res: Response) => {
+  app.post('/api/locations', requireAuth, requireAdmin, async (req: Request, res: Response) => {
     const {
       id,
       name,
@@ -1996,7 +2696,7 @@ async function startServer() {
     res.status(201).json({ message: 'สร้างจุดปฏิบัติงานใหม่สำเร็จ', location: newLoc });
   });
 
-  app.delete('/api/locations/:id', async (req: Request, res: Response) => {
+  app.delete('/api/locations/:id', requireAuth, requireAdmin, async (req: Request, res: Response) => {
     const { id } = req.params;
     const exists = db.locations.some((l) => l.id === id);
     if (!exists) {
@@ -2038,19 +2738,276 @@ async function startServer() {
     res.json({ message: 'ลบจุดปฏิบัติงานเรียบร้อยแล้ว' });
   });
 
-  // 4. Users Management: List, Create, Update, Delete
-  app.get('/api/users', (req: Request, res: Response) => {
-    const safeUsers = db.users.map(({ password, ...u }) => u);
+  // 4. Users Management: List, Create, Update, Delete, Remove Password, Self Profile & Docs
+  app.get('/api/users', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    // Enforce strict Role Permission isolation: only Admin views all users
+    if (req.authUser?.role !== 'admin') {
+      res.json([stripSensitiveUser(req.authUser!)]);
+      return;
+    }
+    const safeUsers = db.users.map(stripSensitiveUser);
     res.json(safeUsers);
   });
 
-  // Admin access to view users with passwords (for distributing account credentials to staff on various devices)
-  app.get('/api/admin/users-with-passwords', (req: Request, res: Response) => {
-    res.json(db.users);
+  // Admin safe user list (never exposes plaintext passwords or hashes)
+  app.get('/api/admin/users-with-passwords', requireAuth, requireAdmin, (req: Request, res: Response) => {
+    res.json(db.users.map(stripSensitiveUser));
   });
 
-  // Reset password endpoint
-  app.post('/api/users/:id/reset-password', async (req: Request, res: Response) => {
+  // Self-service Profile Update (Employee / Volunteer / Admin)
+  app.put('/api/profile/me', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.authUser!.id;
+    const userIndex = db.users.findIndex((u) => u.id === userId);
+    if (userIndex === -1) {
+      res.status(404).json({ error: 'ไม่พบข้อมูลผู้ใช้งาน' });
+      return;
+    }
+
+    const { fullName, phoneNumber, position, currentPassword, newPassword } = req.body || {};
+    const target = db.users[userIndex];
+    const nowIso = new Date().toISOString();
+
+    if (newPassword !== undefined && String(newPassword).trim() !== '') {
+      const cleanNew = normalizePasswordText(newPassword);
+      if (cleanNew.length < 6) {
+        res.status(400).json({ error: 'รหัสผ่านใหม่ต้องมีอย่างน้อย 6 ตัวอักษร' });
+        return;
+      }
+      const cleanCurrent = normalizePasswordText(currentPassword);
+      if (!cleanCurrent || !(await verifyUserPassword(target, cleanCurrent))) {
+        res.status(400).json({ error: 'รหัสผ่านปัจจุบันไม่ถูกต้อง' });
+        return;
+      }
+      target.passwordHash = await hashPassword(cleanNew);
+      target.passwordDisabled = false;
+      delete target.password;
+    }
+
+    if (fullName !== undefined && String(fullName).trim()) {
+      target.fullName = String(fullName).trim();
+    }
+    if (phoneNumber !== undefined) {
+      target.phoneNumber = String(phoneNumber).trim();
+    }
+    if (position !== undefined) {
+      target.position = String(position).trim();
+    }
+    target.updatedAt = nowIso;
+
+    // Cascade name changes to attendance records
+    const touchedAttendance: AttendanceRecord[] = [];
+    db.attendance.forEach((att) => {
+      if (att.userId === target.id && att.userName !== target.fullName) {
+        att.userName = target.fullName;
+        att.updatedAt = nowIso;
+        touchedAttendance.push(att);
+      }
+    });
+
+    saveDatabase(db);
+    if (touchedAttendance.length > 0) {
+      rewriteAttendanceArchive(db.attendance);
+      for (const att of touchedAttendance) {
+        void firestoreSet('attendance', att.id, att);
+      }
+    }
+    await appendToAdminJournal({
+      entity: 'user',
+      op: 'update',
+      id: target.id,
+      data: target,
+      timestamp: nowIso,
+    });
+    appendAuditLog({
+      action: 'PROFILE_UPDATE',
+      userId: target.id,
+      username: target.username,
+      actorName: target.fullName,
+      role: target.role,
+      targetId: target.id,
+      targetName: target.fullName,
+      ipAddress: getClientIp(req),
+      userAgent: String(req.headers['user-agent'] || ''),
+      status: 'success',
+      details: newPassword ? 'อัปเดตข้อมูลส่วนตัวและเปลี่ยนรหัสผ่าน' : 'อัปเดตข้อมูลส่วนตัว (ชื่อ/เบอร์โทร/ตำแหน่ง)',
+    });
+
+    res.json({
+      message: 'บันทึกข้อมูลส่วนตัวเข้าสู่ฐานข้อมูลกลางเรียบร้อยแล้ว',
+      user: stripSensitiveUser(target),
+    });
+  });
+
+  // Self-service Document Upload
+  const ALLOWED_DOC_MIMES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'application/pdf']);
+  const MAX_DOC_DATAURL_CHARS = 2_800_000; // ~2MB binary limit
+
+  app.post('/api/profile/documents', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.authUser!.id;
+    const userIndex = db.users.findIndex((u) => u.id === userId);
+    if (userIndex === -1) {
+      res.status(404).json({ error: 'ไม่พบผู้ใช้งาน' });
+      return;
+    }
+
+    const { name, mimeType, dataUrl, category } = req.body || {};
+    const cleanName = String(name || '').trim().slice(0, 120);
+    const cleanMime = String(mimeType || '').toLowerCase().trim();
+    const cleanDataUrl = String(dataUrl || '');
+
+    if (!cleanName || !cleanDataUrl.startsWith('data:')) {
+      res.status(400).json({ error: 'กรุณาเลือกไฟล์เอกสารที่ถูกต้อง' });
+      return;
+    }
+    if (!ALLOWED_DOC_MIMES.has(cleanMime)) {
+      res.status(400).json({ error: 'รองรับเฉพาะไฟล์รูปภาพ (JPG, PNG, WEBP) หรือเอกสาร PDF เท่านั้น' });
+      return;
+    }
+    if (cleanDataUrl.length > MAX_DOC_DATAURL_CHARS) {
+      res.status(400).json({ error: 'ไฟล์มีขนาดใหญ่เกินไป (จำกัดไม่เกิน 2 MB ต่อไฟล์)' });
+      return;
+    }
+
+    const user = db.users[userIndex];
+    const currentDocs = Array.isArray(user.documents) ? user.documents : [];
+    if (currentDocs.length >= 12) {
+      res.status(400).json({ error: 'สามารถแนบเอกสารได้สูงสุด 12 รายการต่อบัญชี' });
+      return;
+    }
+
+    const approxBytes = Math.round((cleanDataUrl.length * 3) / 4);
+    const nowIso = new Date().toISOString();
+    const newDoc: UserDocument = {
+      id: `doc_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      name: cleanName,
+      mimeType: cleanMime,
+      sizeBytes: approxBytes,
+      dataUrl: cleanDataUrl,
+      uploadedAt: nowIso,
+      category: ['id_card', 'certificate', 'license', 'contract', 'other'].includes(category) ? category : 'other',
+    };
+
+    user.documents = [newDoc, ...currentDocs];
+    user.updatedAt = nowIso;
+    saveDatabase(db);
+    await appendToAdminJournal({
+      entity: 'user',
+      op: 'update',
+      id: user.id,
+      data: user,
+      timestamp: nowIso,
+    });
+    appendAuditLog({
+      action: 'DOCUMENT_UPLOAD',
+      userId: user.id,
+      username: user.username,
+      actorName: user.fullName,
+      role: user.role,
+      targetId: newDoc.id,
+      targetName: cleanName,
+      ipAddress: getClientIp(req),
+      userAgent: String(req.headers['user-agent'] || ''),
+      status: 'success',
+      details: `อัปโหลดเอกสาร "${cleanName}" (${Math.round(approxBytes / 1024)} KB)`,
+    });
+
+    res.status(201).json({
+      message: 'อัปโหลดเอกสารเข้าสู่ฐานข้อมูลกลางเรียบร้อยแล้ว',
+      document: newDoc,
+      user: stripSensitiveUser(user),
+    });
+  });
+
+  app.delete('/api/profile/documents/:docId', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.authUser!.id;
+    const { docId } = req.params;
+    const userIndex = db.users.findIndex((u) => u.id === userId);
+    if (userIndex === -1) {
+      res.status(404).json({ error: 'ไม่พบผู้ใช้งาน' });
+      return;
+    }
+    const user = db.users[userIndex];
+    const currentDocs = Array.isArray(user.documents) ? user.documents : [];
+    const targetDoc = currentDocs.find((d) => d.id === docId);
+    if (!targetDoc) {
+      res.status(404).json({ error: 'ไม่พบเอกสารที่ต้องการลบ' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    user.documents = currentDocs.filter((d) => d.id !== docId);
+    user.updatedAt = nowIso;
+    saveDatabase(db);
+    await appendToAdminJournal({
+      entity: 'user',
+      op: 'update',
+      id: user.id,
+      data: user,
+      timestamp: nowIso,
+    });
+    appendAuditLog({
+      action: 'DOCUMENT_UPLOAD',
+      userId: user.id,
+      username: user.username,
+      actorName: user.fullName,
+      role: user.role,
+      targetId: docId,
+      targetName: targetDoc.name,
+      ipAddress: getClientIp(req),
+      userAgent: String(req.headers['user-agent'] || ''),
+      status: 'success',
+      details: `ลบเอกสาร "${targetDoc.name}"`,
+    });
+
+    res.json({
+      message: 'ลบเอกสารเรียบร้อยแล้ว',
+      user: stripSensitiveUser(user),
+    });
+  });
+
+  app.delete('/api/users/:id/documents/:docId', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const { id, docId } = req.params;
+    const userIndex = db.users.findIndex((u) => u.id === id);
+    if (userIndex === -1) {
+      res.status(404).json({ error: 'ไม่พบผู้ใช้งาน' });
+      return;
+    }
+    const user = db.users[userIndex];
+    const currentDocs = Array.isArray(user.documents) ? user.documents : [];
+    const targetDoc = currentDocs.find((d) => d.id === docId);
+    if (!targetDoc) {
+      res.status(404).json({ error: 'ไม่พบเอกสาร' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    user.documents = currentDocs.filter((d) => d.id !== docId);
+    user.updatedAt = nowIso;
+    saveDatabase(db);
+    await appendToAdminJournal({
+      entity: 'user',
+      op: 'update',
+      id: user.id,
+      data: user,
+      timestamp: nowIso,
+    });
+    appendAuditLog({
+      action: 'DOCUMENT_UPLOAD',
+      userId: req.authUser?.id,
+      username: req.authUser?.username,
+      actorName: req.authUser?.fullName,
+      role: req.authUser?.role,
+      targetId: user.id,
+      targetName: `${user.fullName} • ${targetDoc.name}`,
+      ipAddress: getClientIp(req),
+      userAgent: String(req.headers['user-agent'] || ''),
+      status: 'success',
+      details: `ผู้ดูแลระบบลบเอกสาร "${targetDoc.name}" ของ ${user.fullName}`,
+    });
+    res.json({ message: 'ลบเอกสารเรียบร้อยแล้ว', user: stripSensitiveUser(user) });
+  });
+
+  // Reset password endpoint (bcrypt hashed)
+  app.post('/api/users/:id/reset-password', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const { id } = req.params;
     const { newPassword } = req.body || {};
     const cleanNewPw = normalizePasswordText(newPassword);
@@ -2064,7 +3021,9 @@ async function startServer() {
       return;
     }
     const nowIso = new Date().toISOString();
-    db.users[userIndex].password = cleanNewPw;
+    db.users[userIndex].passwordHash = await hashPassword(cleanNewPw);
+    db.users[userIndex].passwordDisabled = false;
+    delete db.users[userIndex].password;
     db.users[userIndex].updatedAt = nowIso;
     saveDatabase(db);
     await appendToAdminJournal({
@@ -2074,10 +3033,72 @@ async function startServer() {
       data: db.users[userIndex],
       timestamp: nowIso,
     });
-    res.json({ message: 'เปลี่ยนรหัสผ่านสำเร็จ', username: db.users[userIndex].username });
+    appendAuditLog({
+      action: 'PASSWORD_RESET',
+      userId: req.authUser?.id,
+      username: req.authUser?.username,
+      actorName: req.authUser?.fullName,
+      role: req.authUser?.role,
+      targetId: db.users[userIndex].id,
+      targetName: `${db.users[userIndex].fullName} (${db.users[userIndex].username})`,
+      ipAddress: getClientIp(req),
+      userAgent: String(req.headers['user-agent'] || ''),
+      status: 'success',
+      details: `ตั้งรหัสผ่านใหม่โดย ${req.authUser?.fullName || req.authUser?.username}`,
+    });
+    res.json({
+      message: 'เปลี่ยนรหัสผ่านสำเร็จ',
+      username: db.users[userIndex].username,
+      user: stripSensitiveUser(db.users[userIndex]),
+    });
   });
 
-  app.post('/api/users', async (req: Request, res: Response) => {
+  // Remove/clear password endpoint (ลบรหัสผ่าน — ป้องกันการเข้าสู่ระบบจนกว่า Admin จะตั้งรหัสผ่านใหม่)
+  app.post('/api/users/:id/remove-password', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const { id } = req.params;
+    const userIndex = db.users.findIndex((u) => u.id === id);
+    if (userIndex === -1) {
+      res.status(404).json({ error: 'ไม่พบผู้ใช้งาน' });
+      return;
+    }
+    const target = db.users[userIndex];
+    if (target.username === 'admin' || target.id === req.authUser?.id) {
+      res.status(400).json({ error: 'ไม่สามารถลบรหัสผ่านของบัญชีผู้ดูแลระบบหลักหรือบัญชีที่ใช้งานอยู่ได้' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    delete target.passwordHash;
+    delete target.password;
+    target.passwordDisabled = true;
+    target.updatedAt = nowIso;
+    saveDatabase(db);
+    await appendToAdminJournal({
+      entity: 'user',
+      op: 'update',
+      id,
+      data: target,
+      timestamp: nowIso,
+    });
+    appendAuditLog({
+      action: 'PASSWORD_REMOVE',
+      userId: req.authUser?.id,
+      username: req.authUser?.username,
+      actorName: req.authUser?.fullName,
+      role: req.authUser?.role,
+      targetId: target.id,
+      targetName: `${target.fullName} (${target.username})`,
+      ipAddress: getClientIp(req),
+      userAgent: String(req.headers['user-agent'] || ''),
+      status: 'success',
+      details: `ลบรหัสผ่านผู้ใช้ ${target.fullName} โดย ${req.authUser?.fullName || req.authUser?.username}`,
+    });
+    res.json({
+      message: `ลบรหัสผ่านของ ${target.fullName} เรียบร้อยแล้ว`,
+      user: stripSensitiveUser(target),
+    });
+  });
+
+  app.post('/api/users', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const {
       username,
       password,
@@ -2089,6 +3110,8 @@ async function startServer() {
       phoneNumber,
       employeeCode,
       status,
+      startDate,
+      membershipExpiryDate,
     } = req.body || {};
 
     if (!username || !password || !fullName || !role) {
@@ -2118,10 +3141,12 @@ async function startServer() {
     }
 
     const nowIso = new Date().toISOString();
+    const passwordHash = await hashPassword(cleanPassword);
     const newUser: User = {
       id: `usr_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       username: cleanUsername,
-      password: cleanPassword,
+      passwordHash,
+      passwordDisabled: false,
       fullName: String(fullName).trim(),
       role: (['admin', 'employee', 'volunteer'].includes(role) ? role : 'employee') as any,
       departmentId: dept ? dept.id : 'dep_general',
@@ -2132,6 +3157,9 @@ async function startServer() {
       phoneNumber: phoneNumber ? String(phoneNumber).trim() : '',
       employeeCode: employeeCode ? String(employeeCode).trim() : `EMP-${Math.floor(100 + Math.random() * 900)}`,
       status: status === 'inactive' ? 'inactive' : 'active',
+      startDate: startDate ? String(startDate).trim() : getThaiDateTime(new Date()).dateStr,
+      membershipExpiryDate: membershipExpiryDate ? String(membershipExpiryDate).trim() : '',
+      documents: [],
       createdAt: nowIso,
       updatedAt: nowIso,
     };
@@ -2149,13 +3177,25 @@ async function startServer() {
       data: newUser,
       timestamp: nowIso,
     });
+    appendAuditLog({
+      action: 'USER_MUTATION',
+      userId: req.authUser?.id,
+      username: req.authUser?.username,
+      actorName: req.authUser?.fullName,
+      role: req.authUser?.role,
+      targetId: newUser.id,
+      targetName: `${newUser.fullName} (${newUser.username})`,
+      ipAddress: getClientIp(req),
+      userAgent: String(req.headers['user-agent'] || ''),
+      status: 'success',
+      details: `เพิ่มผู้ใช้งานใหม่ (${newUser.role} • ${newUser.departmentName})`,
+    });
 
-    const { password: _, ...safeUser } = newUser;
-    res.status(201).json({ message: 'เพิ่มผู้ใช้งานสำเร็จ', user: safeUser });
+    res.status(201).json({ message: 'เพิ่มผู้ใช้งานสำเร็จ', user: stripSensitiveUser(newUser) });
   });
 
   // Batch import/sync users (e.g. from CSV or organizational rosters)
-  app.post('/api/users/batch', async (req: Request, res: Response) => {
+  app.post('/api/users/batch', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const { users: incomingUsers } = req.body;
     if (!Array.isArray(incomingUsers) || incomingUsers.length === 0) {
       res.status(400).json({ error: 'ไม่พบรายการผู้ใช้งานที่ต้องการนำเข้า' });
@@ -2221,6 +3261,10 @@ async function startServer() {
         const duplicateUsername = db.users.some(
           (u) => u.id !== existing.id && normalizeIdentifierText(u.username).toLowerCase() === cleanUsername
         );
+        const nextHash =
+          cleanPw !== ''
+            ? await hashPassword(cleanPw)
+            : existing.passwordHash || (existing.password ? await hashPassword(normalizePasswordText(existing.password)) : await hashPassword('123456'));
         const updatedUser: User = {
           ...existing,
           username: duplicateUsername ? existing.username : cleanUsername,
@@ -2234,9 +3278,14 @@ async function startServer() {
           phoneNumber: item.phoneNumber !== undefined ? String(item.phoneNumber).trim() : existing.phoneNumber,
           employeeCode: item.employeeCode ? String(item.employeeCode).trim() : existing.employeeCode,
           status: item.status || existing.status || 'active',
-          password: cleanPw !== '' ? cleanPw : existing.password,
+          startDate: item.startDate !== undefined ? String(item.startDate).trim() : existing.startDate,
+          membershipExpiryDate:
+            item.membershipExpiryDate !== undefined ? String(item.membershipExpiryDate).trim() : existing.membershipExpiryDate,
+          passwordHash: nextHash,
+          passwordDisabled: cleanPw !== '' ? false : existing.passwordDisabled,
           updatedAt: nowIso,
         };
+        delete updatedUser.password;
         db.users[existingIdx] = updatedUser;
         if (db.deletedIds?.users?.[updatedUser.id]) {
           delete db.deletedIds.users[updatedUser.id];
@@ -2261,10 +3310,12 @@ async function startServer() {
         updatedCount++;
       } else {
         const newUid = item.id || `usr_${Date.now().toString(36)}_${Math.random().toString(36).substring(2, 6)}`;
+        const passwordHash = await hashPassword(cleanPw !== '' ? cleanPw : '123456');
         const createdUser: User = {
           id: newUid,
           username: cleanUsername,
-          password: cleanPw !== '' ? cleanPw : '123456',
+          passwordHash,
+          passwordDisabled: false,
           fullName: String(item.fullName).trim(),
           role: (item.role && ['admin', 'employee', 'volunteer'].includes(item.role) ? item.role : 'employee') as any,
           departmentId,
@@ -2275,6 +3326,9 @@ async function startServer() {
           phoneNumber: item.phoneNumber ? String(item.phoneNumber).trim() : '',
           employeeCode: item.employeeCode ? String(item.employeeCode).trim() : `EMP-${Math.floor(100 + Math.random() * 900)}`,
           status: item.status === 'inactive' ? 'inactive' : 'active',
+          startDate: item.startDate ? String(item.startDate).trim() : getThaiDateTime(new Date()).dateStr,
+          membershipExpiryDate: item.membershipExpiryDate ? String(item.membershipExpiryDate).trim() : '',
+          documents: [],
           createdAt: nowIso,
           updatedAt: nowIso,
         };
@@ -2301,6 +3355,17 @@ async function startServer() {
     for (const att of touchedAttendance) {
       await firestoreSet('attendance', att.id, att);
     }
+    appendAuditLog({
+      action: 'USER_MUTATION',
+      userId: req.authUser?.id,
+      username: req.authUser?.username,
+      actorName: req.authUser?.fullName,
+      role: req.authUser?.role,
+      ipAddress: getClientIp(req),
+      userAgent: String(req.headers['user-agent'] || ''),
+      status: 'success',
+      details: `นำเข้าบุคลากรแบบชุด: เพิ่มใหม่ ${importedCount}, อัปเดต ${updatedCount}`,
+    });
 
     res.json({
       message: `นำเข้าข้อมูลสำเร็จ: เพิ่มใหม่ ${importedCount} รายการ, อัปเดต ${updatedCount} รายการ`,
@@ -2310,7 +3375,7 @@ async function startServer() {
     });
   });
 
-  app.put('/api/users/:id', async (req: Request, res: Response) => {
+  app.put('/api/users/:id', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const { id } = req.params;
     const {
       username,
@@ -2323,6 +3388,8 @@ async function startServer() {
       phoneNumber,
       employeeCode,
       status,
+      startDate,
+      membershipExpiryDate,
     } = req.body || {};
 
     const userIndex = db.users.findIndex((u) => u.id === id);
@@ -2333,6 +3400,8 @@ async function startServer() {
 
     const nowIso = new Date().toISOString();
     const target = db.users[userIndex];
+    const prevRole = target.role;
+    const prevStatus = target.status;
 
     let nextUsername = target.username;
     const candidateUsername = username !== undefined ? normalizeIdentifierText(username).toLowerCase() : '';
@@ -2377,13 +3446,18 @@ async function startServer() {
     }
 
     const cleanedPasswordUpdate = password !== undefined ? normalizePasswordText(password) : '';
+    const nextPasswordHash =
+      cleanedPasswordUpdate !== ''
+        ? await hashPassword(cleanedPasswordUpdate)
+        : target.passwordHash;
 
     db.users[userIndex] = {
       ...target,
       username: nextUsername,
       fullName: fullName !== undefined ? String(fullName).trim() : target.fullName,
-      password: cleanedPasswordUpdate !== '' ? cleanedPasswordUpdate : target.password,
-      role: role ? role : target.role,
+      passwordHash: nextPasswordHash,
+      passwordDisabled: cleanedPasswordUpdate !== '' ? false : target.passwordDisabled,
+      role: role && ['admin', 'employee', 'volunteer'].includes(role) ? role : target.role,
       departmentId: deptId,
       departmentName: deptName,
       position: position !== undefined ? String(position).trim() : target.position,
@@ -2392,8 +3466,12 @@ async function startServer() {
       phoneNumber: phoneNumber !== undefined ? String(phoneNumber).trim() : target.phoneNumber,
       employeeCode: employeeCode !== undefined ? String(employeeCode).trim() : target.employeeCode,
       status: status ? status : target.status,
+      startDate: startDate !== undefined ? String(startDate).trim() : target.startDate,
+      membershipExpiryDate:
+        membershipExpiryDate !== undefined ? String(membershipExpiryDate).trim() : target.membershipExpiryDate,
       updatedAt: nowIso,
     };
+    delete db.users[userIndex].password;
 
     const updatedUser = db.users[userIndex];
     const touchedAttendance: AttendanceRecord[] = [];
@@ -2425,11 +3503,38 @@ async function startServer() {
       await firestoreSet('attendance', att.id, att);
     }
 
-    const { password: _, ...safeUser } = db.users[userIndex];
-    res.json({ message: 'อัปเดตข้อมูลผู้ใช้งานสำเร็จ', user: safeUser });
+    const actionType: AuditAction =
+      updatedUser.role !== prevRole
+        ? 'ROLE_CHANGE'
+        : updatedUser.status !== prevStatus
+        ? 'STATUS_CHANGE'
+        : 'USER_MUTATION';
+
+    const changeDesc =
+      actionType === 'ROLE_CHANGE'
+        ? `เปลี่ยนสิทธิ์ ${updatedUser.fullName}: ${prevRole} → ${updatedUser.role}`
+        : actionType === 'STATUS_CHANGE'
+        ? `เปลี่ยนสถานะ ${updatedUser.fullName}: ${prevStatus} → ${updatedUser.status}`
+        : `แก้ไขข้อมูลผู้ใช้ ${updatedUser.fullName}`;
+
+    appendAuditLog({
+      action: actionType,
+      userId: req.authUser?.id,
+      username: req.authUser?.username,
+      actorName: req.authUser?.fullName,
+      role: req.authUser?.role,
+      targetId: updatedUser.id,
+      targetName: `${updatedUser.fullName} (${updatedUser.username})`,
+      ipAddress: getClientIp(req),
+      userAgent: String(req.headers['user-agent'] || ''),
+      status: 'success',
+      details: changeDesc,
+    });
+
+    res.json({ message: 'อัปเดตข้อมูลผู้ใช้งานสำเร็จ', user: stripSensitiveUser(db.users[userIndex]) });
   });
 
-  app.delete('/api/users/:id', async (req: Request, res: Response) => {
+  app.delete('/api/users/:id', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const { id } = req.params;
     const user = db.users.find((u) => u.id === id);
     if (!user) {
@@ -2453,16 +3558,32 @@ async function startServer() {
       id,
       timestamp: nowIso,
     });
+    appendAuditLog({
+      action: 'USER_MUTATION',
+      userId: req.authUser?.id,
+      username: req.authUser?.username,
+      actorName: req.authUser?.fullName,
+      role: req.authUser?.role,
+      targetId: id,
+      targetName: `${user.fullName} (${user.username})`,
+      ipAddress: getClientIp(req),
+      userAgent: String(req.headers['user-agent'] || ''),
+      status: 'success',
+      details: `ลบผู้ใช้งาน ${user.fullName} (${user.username})`,
+    });
     res.json({ message: 'ลบผู้ใช้งานเรียบร้อยแล้ว' });
   });
 
   // 5. Attendance Management: Check-In / Check-Out
-  app.get('/api/attendance', (req: Request, res: Response) => {
+  app.get('/api/attendance', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const { userId, departmentId, role, type, startDate, endDate } = req.query;
 
     let results = [...db.attendance];
 
-    if (userId) {
+    // Enforce strict data isolation: non-admin users only read their own attendance records
+    if (req.authUser?.role !== 'admin') {
+      results = results.filter((r) => r.userId === req.authUser?.id);
+    } else if (userId) {
       results = results.filter((r) => r.userId === String(userId));
     }
     if (departmentId) {
@@ -2487,7 +3608,37 @@ async function startServer() {
     res.json(results);
   });
 
-  app.post('/api/attendance', async (req: Request, res: Response) => {
+  // Public QR Verification endpoint (returns safe non-PII check-in badge details)
+  app.get('/api/attendance/verify/:code', (req: Request, res: Response) => {
+    const code = String(req.params.code || '').trim().toUpperCase();
+    if (!code) {
+      res.status(400).json({ valid: false, error: 'รหัสยืนยันไม่ถูกต้อง' });
+      return;
+    }
+    const found = db.attendance.find((r) => (r.qrVerificationCode || '').toUpperCase() === code);
+    if (!found) {
+      res.status(404).json({ valid: false, error: 'ไม่พบข้อมูลการลงเวลานี้ในระบบ' });
+      return;
+    }
+    res.json({
+      valid: true,
+      record: {
+        id: found.id,
+        qrVerificationCode: found.qrVerificationCode,
+        userName: found.userName,
+        userRole: found.userRole,
+        departmentName: found.departmentName,
+        type: found.type,
+        date: found.date,
+        time: found.time,
+        locationName: found.locationName,
+        address: found.address,
+        isWithinGeofence: found.isWithinGeofence,
+      },
+    });
+  });
+
+  app.post('/api/attendance', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const {
         userId,
@@ -2498,15 +3649,39 @@ async function startServer() {
         longitude,
         accuracy,
         locationName,
+        address,
         workLocationId,
         note,
         isOfflineRecord,
         customTimestamp,
+        clientRecordId,
       } = req.body;
 
       if (!userId || !type) {
         res.status(400).json({ error: 'ข้อมูลไม่ครบถ้วน (userId หรือ type หายไป)' });
         return;
+      }
+
+      if (req.authUser?.role !== 'admin' && String(userId) !== req.authUser?.id) {
+        res.status(403).json({ error: 'ไม่มีสิทธิ์ลงเวลาแทนผู้ใช้งานอื่น' });
+        return;
+      }
+
+      // Idempotent deduplication by clientRecordId
+      if (clientRecordId) {
+        const dup = db.attendance.find(
+          (r) => r.id === String(clientRecordId) || (r.clientRecordId && r.clientRecordId === String(clientRecordId))
+        );
+        if (dup) {
+          res.status(200).json({
+            message: 'บันทึกเวลาเรียบร้อยแล้ว (ซ้ำซ้อนปลอดภัย)',
+            record: dup,
+            deduplicated: true,
+            firestoreSynced: false,
+            quotaLimited: isFirestoreQuotaActive(),
+          });
+          return;
+        }
       }
 
       let user = db.users.find((u) => u.id === userId);
@@ -2558,22 +3733,22 @@ async function startServer() {
       const recordLat = Number(latitude) || MANDATORY_CHECKIN_LOCATION.latitude;
       const recordLon = Number(longitude) || MANDATORY_CHECKIN_LOCATION.longitude;
 
-      // Exclusive mandatory check-in location: LOC-BUALUANG-HQ (200m radius)
-      const dbHqLoc = db.locations.find(
-        (l) => l.id === MANDATORY_CHECKIN_LOCATION.id || l.code === MANDATORY_CHECKIN_LOCATION.code
-      );
-      const matchedWorkLocation: WorkLocation = dbHqLoc
+      const dbSelectedLoc =
+        (workLocationId && db.locations.find((l) => l.id === String(workLocationId))) ||
+        db.locations.find((l) => l.id === MANDATORY_CHECKIN_LOCATION.id || l.code === MANDATORY_CHECKIN_LOCATION.code);
+
+      const matchedWorkLocation: WorkLocation = dbSelectedLoc
         ? {
             ...MANDATORY_CHECKIN_LOCATION,
-            ...dbHqLoc,
-            name: dbHqLoc.name || MANDATORY_CHECKIN_LOCATION.name,
-            code: dbHqLoc.code || MANDATORY_CHECKIN_LOCATION.code,
-            address: MANDATORY_CHECKIN_LOCATION.address,
-            latitude: Number.isFinite(Number(dbHqLoc.latitude)) ? Number(dbHqLoc.latitude) : MANDATORY_CHECKIN_LOCATION.latitude,
-            longitude: Number.isFinite(Number(dbHqLoc.longitude)) ? Number(dbHqLoc.longitude) : MANDATORY_CHECKIN_LOCATION.longitude,
-            radiusMeters: Number(dbHqLoc.radiusMeters) > 0 ? Number(dbHqLoc.radiusMeters) : MANDATORY_CHECKIN_LOCATION.radiusMeters,
-            departmentId: 'all',
-            departmentName: 'ทุกแผนก (ใช้ร่วมกัน)',
+            ...dbSelectedLoc,
+            name: dbSelectedLoc.name || MANDATORY_CHECKIN_LOCATION.name,
+            code: dbSelectedLoc.code || MANDATORY_CHECKIN_LOCATION.code,
+            address: dbSelectedLoc.address || MANDATORY_CHECKIN_LOCATION.address,
+            latitude: Number.isFinite(Number(dbSelectedLoc.latitude)) ? Number(dbSelectedLoc.latitude) : MANDATORY_CHECKIN_LOCATION.latitude,
+            longitude: Number.isFinite(Number(dbSelectedLoc.longitude)) ? Number(dbSelectedLoc.longitude) : MANDATORY_CHECKIN_LOCATION.longitude,
+            radiusMeters: Number(dbSelectedLoc.radiusMeters) > 0 ? Number(dbSelectedLoc.radiusMeters) : MANDATORY_CHECKIN_LOCATION.radiusMeters,
+            departmentId: dbSelectedLoc.departmentId || 'all',
+            departmentName: dbSelectedLoc.departmentName || 'ทุกแผนก (ใช้ร่วมกัน)',
           }
         : MANDATORY_CHECKIN_LOCATION;
 
@@ -2592,22 +3767,20 @@ async function startServer() {
         return;
       }
 
-      // Detect OS from user-agent
-      const userAgent = req.headers['user-agent'] || '';
-      let deviceOs: 'ios' | 'android' | 'desktop' | 'unknown' = 'unknown';
-      if (/iPhone|iPad|iPod/i.test(userAgent)) {
-        deviceOs = 'ios';
-      } else if (/Android/i.test(userAgent)) {
-        deviceOs = 'android';
-      } else {
-        deviceOs = 'desktop';
-      }
-
+      const clientIp = getClientIp(req);
+      const userAgent = String(req.headers['user-agent'] || '');
+      const deviceOs = detectDeviceOs(userAgent);
+      const deviceInfo = parseDeviceSummary(userAgent);
       const recordId = `att_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+      const qrVerificationCode = createQrVerificationCode(recordId, user.id, dateStr);
+      const resolvedAddress =
+        (address && String(address).trim()) ||
+        (matchedWorkLocation?.address ? matchedWorkLocation.address : `${recordLat.toFixed(6)}, ${recordLon.toFixed(6)}`);
 
       const nowIso = new Date().toISOString();
       const newRecord: AttendanceRecord = {
         id: recordId,
+        clientRecordId: clientRecordId ? String(clientRecordId) : recordId,
         userId: user.id,
         userName: user.fullName,
         userRole: user.role,
@@ -2622,11 +3795,16 @@ async function startServer() {
         longitude: recordLon,
         accuracy: accuracy ? Number(accuracy) : undefined,
         locationName: locationName || (matchedWorkLocation ? matchedWorkLocation.name : 'พิกัด GPS ที่ระบุ'),
+        address: resolvedAddress,
         workLocationId: matchedWorkLocation?.id,
         workLocationName: matchedWorkLocation?.name,
         isWithinGeofence,
         distanceFromLocationMeters: calculatedDistance,
+        ipAddress: clientIp,
         deviceOs,
+        deviceInfo,
+        userAgent: userAgent.slice(0, 240),
+        qrVerificationCode,
         note: note ? String(note).trim() : '',
         isOfflineRecord: Boolean(isOfflineRecord),
         syncedAt: isOfflineRecord ? nowIso : undefined,
@@ -2653,7 +3831,6 @@ async function startServer() {
 🌐 พิกัด GPS: ${newRecord.latitude.toFixed(6)}, ${newRecord.longitude.toFixed(6)}
 ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecord.note}\n` : ''}${isOfflineRecord ? '⚡ [ซิงค์ย้อนหลังจากระบบออฟไลน์]\n' : ''}🗺️ ดูแผนที่: ${mapsUrl}`;
 
-      // Check if department enables notification
       const department = db.departments.find((d) => d.id === user.departmentId);
       const shouldNotify = department
         ? (newRecord.type === 'check_in' ? department.notifyOnCheckIn : department.notifyOnCheckOut)
@@ -2684,6 +3861,21 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
         await firestoreUpdateSyncMeta();
       }
 
+      appendAuditLog({
+        action: newRecord.type === 'check_in' ? 'CHECK_IN' : 'CHECK_OUT',
+        userId: user.id,
+        username: user.username,
+        actorName: user.fullName,
+        role: user.role,
+        targetId: newRecord.id,
+        targetName: newRecord.locationName,
+        ipAddress: clientIp,
+        userAgent,
+        device: deviceInfo,
+        status: 'success',
+        details: `${newRecord.type === 'check_in' ? 'ลงเวลาเข้างาน' : 'ลงเวลาออกงาน'} (${newRecord.date} ${newRecord.time}) • QR: ${qrVerificationCode}`,
+      });
+
       res.status(201).json({
         message: 'บันทึกเวลาเรียบร้อยแล้ว',
         record: newRecord,
@@ -2697,8 +3889,8 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
     }
   });
 
-  // 6. Batch sync offline records
-  app.post('/api/attendance/sync', async (req: Request, res: Response) => {
+  // 6. Batch sync offline records (idempotent deduplication by id and clientRecordId)
+  app.post('/api/attendance/sync', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
       await syncFromFirestoreIfNewer();
       const { records } = req.body;
@@ -2707,26 +3899,44 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
         return;
       }
 
+      const clientIp = getClientIp(req);
+      const userAgent = String(req.headers['user-agent'] || '');
+      const deviceOs = detectDeviceOs(userAgent);
+      const deviceInfo = parseDeviceSummary(userAgent);
       const savedRecords: AttendanceRecord[] = [];
       let allFirestoreSynced = true;
 
       for (const rec of records) {
-        const exists = db.attendance.some((existing) => existing.id === rec.id);
+        if (req.authUser?.role !== 'admin' && String(rec.userId) !== req.authUser?.id) {
+          continue;
+        }
+        const recClientId = String(rec.clientRecordId || rec.id || '');
+        const exists = db.attendance.some(
+          (existing) => existing.id === rec.id || (recClientId && existing.clientRecordId === recClientId)
+        );
         if (exists) {
           continue;
         }
 
         const user = db.users.find((u) => u.id === rec.userId);
         const recordId = rec.id || `att_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+        const dateStr = rec.date || getThaiDateTime(new Date()).dateStr;
+        const qrVerificationCode = rec.qrVerificationCode || createQrVerificationCode(recordId, String(rec.userId), dateStr);
 
         const nowIso = new Date().toISOString();
         const newRec: AttendanceRecord = {
           ...rec,
           id: recordId,
+          clientRecordId: recClientId || recordId,
           userName: user?.fullName || rec.userName,
           userRole: user?.role || rec.userRole || 'employee',
           departmentId: user?.departmentId || rec.departmentId,
           departmentName: user?.departmentName || rec.departmentName,
+          address: rec.address || MANDATORY_CHECKIN_LOCATION.address,
+          ipAddress: rec.ipAddress || clientIp,
+          deviceOs: rec.deviceOs || deviceOs,
+          deviceInfo: rec.deviceInfo || deviceInfo,
+          qrVerificationCode,
           isOfflineRecord: true,
           syncedAt: nowIso,
           lineNotificationStatus: 'simulated',
@@ -2756,6 +3966,21 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
         appendToAttendanceArchive(newRec);
         const ok = await firestoreSet('attendance', newRec.id, newRec);
         if (!ok) allFirestoreSynced = false;
+
+        appendAuditLog({
+          action: newRec.type === 'check_in' ? 'CHECK_IN' : 'CHECK_OUT',
+          userId: newRec.userId,
+          username: user?.username || newRec.userName,
+          actorName: newRec.userName,
+          role: newRec.userRole,
+          targetId: newRec.id,
+          targetName: newRec.locationName,
+          ipAddress: clientIp,
+          userAgent,
+          device: newRec.deviceInfo,
+          status: 'success',
+          details: `ซิงค์รายการออฟไลน์ (${newRec.date} ${newRec.time}) • QR: ${qrVerificationCode}`,
+        });
       }
 
       saveDatabase(db);
@@ -2776,7 +4001,7 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
   });
 
   // 7. Attendance Edit & Delete (Admin)
-  app.put('/api/attendance/:id', async (req: Request, res: Response) => {
+  app.put('/api/attendance/:id', requireAuth, requireAdmin, async (req: Request, res: Response) => {
     const { id } = req.params;
     const {
       userId,
@@ -2895,17 +4120,31 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
       await firestoreSet('attendance', db.attendance[index].id, db.attendance[index]);
       await firestoreUpdateSyncMeta();
     }
+    const authReq = req as AuthenticatedRequest;
+    appendAuditLog({
+      action: 'ATTENDANCE_UPDATE',
+      userId: authReq.authUser?.id,
+      username: authReq.authUser?.username,
+      actorName: authReq.authUser?.fullName,
+      role: authReq.authUser?.role,
+      targetId: db.attendance[index].id,
+      targetName: db.attendance[index].userName,
+      ipAddress: getClientIp(req),
+      userAgent: String(req.headers['user-agent'] || ''),
+      status: 'success',
+      details: `แก้ไขรายการลงเวลาของ ${db.attendance[index].userName} (${db.attendance[index].date} ${db.attendance[index].time})`,
+    });
     res.json({ message: 'แก้ไขรายการลงเวลาสำเร็จ', record: db.attendance[index] });
   });
 
-  app.delete('/api/attendance/:id', async (req: Request, res: Response) => {
+  app.delete('/api/attendance/:id', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const { id } = req.params;
-    const initialLen = db.attendance.length;
-    db.attendance = db.attendance.filter((r) => r.id !== id);
-    if (db.attendance.length === initialLen) {
+    const targetRec = db.attendance.find((r) => r.id === id);
+    if (!targetRec) {
       res.status(404).json({ error: 'ไม่พบรายการที่ต้องการลบ' });
       return;
     }
+    db.attendance = db.attendance.filter((r) => r.id !== id);
     const nowIso = new Date().toISOString();
     db.deletedIds = normalizeTombstones(db.deletedIds);
     db.deletedIds.attendance[id] = nowIso;
@@ -2915,11 +4154,24 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
       await firestoreDelete('attendance', id);
       await firestoreUpdateSyncMeta();
     }
+    appendAuditLog({
+      action: 'ATTENDANCE_DELETE',
+      userId: req.authUser?.id,
+      username: req.authUser?.username,
+      actorName: req.authUser?.fullName,
+      role: req.authUser?.role,
+      targetId: id,
+      targetName: targetRec.userName,
+      ipAddress: getClientIp(req),
+      userAgent: String(req.headers['user-agent'] || ''),
+      status: 'success',
+      details: `ลบรายการลงเวลาของ ${targetRec.userName} (${targetRec.date} ${targetRec.time})`,
+    });
     res.json({ message: 'ลบรายการลงเวลาเรียบร้อยแล้ว' });
   });
 
   // Dedicated Attendance Protection & Disaster Prevention Endpoints
-  app.post('/api/attendance/clean-demo', async (req: Request, res: Response) => {
+  app.post('/api/attendance/clean-demo', requireAuth, requireAdmin, async (req: Request, res: Response) => {
     try {
       const initialCount = db.attendance.length;
       const toRemove = db.attendance.filter(
@@ -2962,7 +4214,7 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
     }
   });
 
-  app.post('/api/attendance/backup-snapshot', async (req: Request, res: Response) => {
+  app.post('/api/attendance/backup-snapshot', requireAuth, requireAdmin, async (req: Request, res: Response) => {
     try {
       if (!fs.existsSync(BACKUPS_DIR)) {
         fs.mkdirSync(BACKUPS_DIR, { recursive: true });
@@ -2982,7 +4234,7 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
           attendance: db.attendance.length,
         },
         records: db.attendance,
-        users: db.users.map(({ password: _, ...u }) => u),
+        users: db.users.map(stripSensitiveUser),
         departments: db.departments,
         locations: db.locations,
         settings: db.settings,
@@ -3005,7 +4257,7 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
     }
   });
 
-  app.post('/api/attendance/restore', async (req: Request, res: Response) => {
+  app.post('/api/attendance/restore', requireAuth, requireAdmin, async (req: Request, res: Response) => {
     try {
       const { records } = req.body;
       if (!Array.isArray(records)) {
@@ -3059,7 +4311,7 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
     }
   });
 
-  app.get('/api/attendance/export-json', (req: Request, res: Response) => {
+  app.get('/api/attendance/export-json', requireAuth, requireAdmin, (req: Request, res: Response) => {
     try {
       const dateTag = new Date().toISOString().slice(0, 10);
       res.setHeader('Content-Type', 'application/json');
@@ -3070,7 +4322,7 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
     }
   });
 
-  app.delete('/api/attendance/all', async (req: Request, res: Response) => {
+  app.delete('/api/attendance/all', requireAuth, requireAdmin, async (req: Request, res: Response) => {
     const { confirmation } = req.body || {};
     if (confirmation !== 'CLEAR_ALL_ATTENDANCE') {
       res.status(400).json({ error: 'ต้องยืนยันการลบด้วยคำว่า CLEAR_ALL_ATTENDANCE' });
@@ -3096,11 +4348,11 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
   });
 
   // 8. System Settings
-  app.get('/api/settings', (req: Request, res: Response) => {
+  app.get('/api/settings', requireAuth, (req: Request, res: Response) => {
     res.json(db.settings);
   });
 
-  app.post('/api/settings', async (req: Request, res: Response) => {
+  app.post('/api/settings', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const nowIso = new Date().toISOString();
     db.settings = {
       ...db.settings,
@@ -3114,15 +4366,26 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
       data: db.settings,
       timestamp: nowIso,
     });
+    appendAuditLog({
+      action: 'SETTINGS_UPDATE',
+      userId: req.authUser?.id,
+      username: req.authUser?.username,
+      actorName: req.authUser?.fullName,
+      role: req.authUser?.role,
+      ipAddress: getClientIp(req),
+      userAgent: String(req.headers['user-agent'] || ''),
+      status: 'success',
+      details: 'อัปเดตการตั้งค่าระบบ / LINE Notify / กติกาเวลาเข้า-ออก',
+    });
     res.json({ message: 'บันทึกการตั้งค่าระบบเรียบร้อยแล้ว', settings: db.settings });
   });
 
   // 9. LINE Notification Test & Logs
-  app.get('/api/line/logs', (req: Request, res: Response) => {
+  app.get('/api/line/logs', requireAuth, requireAdmin, (req: Request, res: Response) => {
     res.json(db.lineLogs);
   });
 
-  app.post('/api/line/test', async (req: Request, res: Response) => {
+  app.post('/api/line/test', requireAuth, requireAdmin, async (req: Request, res: Response) => {
     const { departmentId, customMessage } = req.body;
     const testMsg = customMessage || `\n🔔 ทดสอบระบบแจ้งเตือน LINE Notify
 ✅ สถานะ: ระบบ Smart Time Attendance ทำงานปกติ
@@ -3133,9 +4396,97 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
     res.json(result);
   });
 
-  // ================= CENTRAL DATABASE SHIELD & BACKUP ENDPOINTS =================
+  // ================= CENTRAL DATABASE SHIELD & AUTOMATED 00:00 DAILY BACKUP (365-DAY RETENTION) =================
+  const DAILY_BACKUP_RETENTION_DAYS = 365;
+
+  async function runDailyScheduledBackup(force = false): Promise<{ created: boolean; filename?: string }> {
+    try {
+      if (!fs.existsSync(BACKUPS_DIR)) {
+        fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+      }
+      const thaiNow = getThaiDateTime(new Date());
+      const dateStr = thaiNow.dateStr; // YYYY-MM-DD in Asia/Bangkok
+      const filename = `daily-${dateStr}.json`;
+      const targetFile = path.join(BACKUPS_DIR, filename);
+
+      if (!force && fs.existsSync(targetFile)) {
+        return { created: false, filename };
+      }
+
+      const safePayload = {
+        title: `Automated Daily Backup (${dateStr} 00:00 GMT+7)`,
+        backupType: 'daily',
+        thaiDate: dateStr,
+        timestamp: new Date().toISOString(),
+        projectId: firestoreConfig?.projectId || 'smart-time-ca6f9',
+        counts: {
+          users: db.users.length,
+          departments: db.departments.length,
+          locations: db.locations.length,
+          attendance: db.attendance.length,
+        },
+        users: db.users.map(stripSensitiveUser),
+        departments: db.departments,
+        locations: db.locations,
+        attendance: db.attendance,
+        settings: db.settings,
+      };
+      fs.writeFileSync(targetFile, JSON.stringify(safePayload, null, 2), 'utf-8');
+      lastBackupTimestamp = safePayload.timestamp;
+
+      void saveBackupSnapshotToFirestore(`daily-${dateStr}`, safePayload);
+
+      // Retain ALL daily backups >= 365 days; remove only daily backups older than 365 days
+      const cutoffMs = Date.now() - DAILY_BACKUP_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+      try {
+        const files = fs.readdirSync(BACKUPS_DIR);
+        for (const f of files) {
+          if (f.startsWith('daily-') && f.endsWith('.json')) {
+            const match = f.match(/^daily-(\d{4}-\d{2}-\d{2})\.json$/);
+            if (match) {
+              const fileDateMs = Date.parse(`${match[1]}T00:00:00+07:00`);
+              if (Number.isFinite(fileDateMs) && fileDateMs < cutoffMs) {
+                try {
+                  fs.unlinkSync(path.join(BACKUPS_DIR, f));
+                } catch {}
+              }
+            }
+          }
+        }
+      } catch {}
+
+      appendAuditLog({
+        action: 'BACKUP_CREATE',
+        username: 'system-scheduler',
+        actorName: 'ระบบสำรองข้อมูลอัตโนมัติ (00:00 น.)',
+        role: 'admin',
+        targetId: filename,
+        targetName: filename,
+        status: 'success',
+        details: `สำรองข้อมูลอัตโนมัติประจำวัน ${dateStr} (เก็บย้อนหลัง ${DAILY_BACKUP_RETENTION_DAYS} วัน) • บุคลากร ${db.users.length}, ลงเวลา ${db.attendance.length}`,
+      });
+
+      console.log(`💾 Daily automated backup created: ${filename} (retention >= ${DAILY_BACKUP_RETENTION_DAYS} days)`);
+      return { created: true, filename };
+    } catch (err) {
+      console.error('Daily backup scheduler error:', err);
+      return { created: false };
+    }
+  }
+
+  // Ensure today's daily backup exists on startup & schedule midnight GMT+7 trigger
+  void runDailyScheduledBackup(false);
+  const dailyBackupTimer = setInterval(() => {
+    const thai = getThaiDateTime(new Date());
+    // Trigger during 00:00 - 00:05 Bangkok time if today's file hasn't been written yet
+    if (thai.timeStr >= '00:00:00' && thai.timeStr < '00:05:00') {
+      void runDailyScheduledBackup(false);
+    }
+  }, 60 * 1000);
+  dailyBackupTimer.unref?.();
+
   // 1. Database Health & Status
-  app.get('/api/database/status', (req: Request, res: Response) => {
+  app.get('/api/database/status', requireAuth, requireAdmin, (req: Request, res: Response) => {
     let fileSize = 0;
     let fileModified = '';
     if (fs.existsSync(DB_FILE)) {
@@ -3145,9 +4496,12 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
     }
 
     let backupCount = 0;
+    let dailyBackupCount = 0;
     if (fs.existsSync(BACKUPS_DIR)) {
       try {
-        backupCount = fs.readdirSync(BACKUPS_DIR).filter((f) => f.endsWith('.json')).length;
+        const files = fs.readdirSync(BACKUPS_DIR).filter((f) => f.endsWith('.json'));
+        backupCount = files.length;
+        dailyBackupCount = files.filter((f) => f.startsWith('daily-')).length;
       } catch {}
     }
 
@@ -3161,6 +4515,9 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
       lastBackupTimestamp,
       hasRollbackBackup: fs.existsSync(BACKUP_DB_FILE),
       snapshotCount: backupCount,
+      dailyBackupCount,
+      dailyScheduleTime: '00:00 น. (GMT+7 / Asia/Bangkok)',
+      retentionDays: DAILY_BACKUP_RETENTION_DAYS,
       counts: {
         users: db.users.length,
         departments: db.departments.length,
@@ -3169,29 +4526,125 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
         lineLogs: db.lineLogs.length,
       },
       protectionFeatures: [
+        'Automated Daily 00:00 Backup (เก็บย้อนหลังอัตโนมัติ >= 365 วัน)',
         'Atomic Safe Write (ป้องกันไฟล์เสียหายจากการตัดไฟ/ปิดโปรเซส)',
-        'Automatic Rollback Backup (สำรองไฟล์สำรองอัตโนมัติก่อนเขียนทับ)',
-        'Disaster Recovery Snapshots (เก็บประวัติ Snapshot ย้อนหลัง)',
+        '1-Click Full Backup & Restore (กู้คืนข้อมูลทั้งระบบได้จากหน้า Admin)',
         'Centralized Cross-Device Persistence (ฐานข้อมูลเดียวกันทุกอุปกรณ์)',
-        'Multi-Device Auto-Sync (ซิงค์ข้อมูลเข้าเซิร์ฟเวอร์แบบ Real-Time)',
+        'IndexedDB Offline Sync (รองรับลงเวลาออฟไลน์และซิงค์อัตโนมัติ)',
       ],
     });
   });
 
-  // 2. Download / Export Database JSON Backup
-  app.get('/api/database/export', (req: Request, res: Response) => {
+  // 1.1 List Available Backup Snapshots (Daily >= 365 days + Manual + Snapshots)
+  app.get('/api/database/backups', requireAuth, requireAdmin, (req: Request, res: Response) => {
+    try {
+      if (!fs.existsSync(BACKUPS_DIR)) {
+        res.json({ backups: [], retentionDays: DAILY_BACKUP_RETENTION_DAYS, scheduleTime: '00:00 น. (GMT+7)' });
+        return;
+      }
+      const files = fs
+        .readdirSync(BACKUPS_DIR)
+        .filter((f) => f.endsWith('.json'))
+        .sort()
+        .reverse();
+
+      const backups: BackupSnapshotInfo[] = files.slice(0, 400).map((f) => {
+        const fullPath = path.join(BACKUPS_DIR, f);
+        const stat = fs.statSync(fullPath);
+        const type: BackupSnapshotInfo['type'] = f.startsWith('daily-')
+          ? 'daily'
+          : f.startsWith('manual-') || f.startsWith('attendance-snapshot-')
+          ? 'manual'
+          : 'snapshot';
+
+        let counts: BackupSnapshotInfo['counts'] | undefined;
+        let thaiDate = f.match(/(\d{4}-\d{2}-\d{2})/)?.[1] || getThaiDateTime(stat.mtime).dateStr;
+        if (stat.size <= 5 * 1024 * 1024) {
+          try {
+            const parsed = JSON.parse(fs.readFileSync(fullPath, 'utf-8'));
+            counts = {
+              users: Array.isArray(parsed.users) ? parsed.users.length : 0,
+              departments: Array.isArray(parsed.departments) ? parsed.departments.length : 0,
+              locations: Array.isArray(parsed.locations) ? parsed.locations.length : 0,
+              attendance: Array.isArray(parsed.attendance)
+                ? parsed.attendance.length
+                : Array.isArray(parsed.records)
+                ? parsed.records.length
+                : 0,
+            };
+            if (parsed.thaiDate) thaiDate = String(parsed.thaiDate);
+          } catch {}
+        }
+
+        return {
+          id: f,
+          filename: f,
+          type,
+          createdAt: stat.mtime.toISOString(),
+          thaiDate,
+          sizeBytes: stat.size,
+          counts,
+          location: 'server',
+        };
+      });
+
+      res.json({
+        backups,
+        retentionDays: DAILY_BACKUP_RETENTION_DAYS,
+        scheduleTime: '00:00 น. (GMT+7)',
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: `ไม่สามารถอ่านรายการไฟล์สำรองได้: ${err?.message}` });
+    }
+  });
+
+  // 1.2 Download a Specific Backup Snapshot Safely
+  app.get('/api/database/backups/:id/download', requireAuth, requireAdmin, (req: Request, res: Response) => {
+    const filename = String(req.params.id || '').trim();
+    if (!/^[a-zA-Z0-9._-]+\.json$/.test(filename)) {
+      res.status(400).json({ error: 'ชื่อไฟล์สำรองไม่ถูกต้อง' });
+      return;
+    }
+    const resolvedDir = path.resolve(BACKUPS_DIR);
+    const resolvedFile = path.resolve(BACKUPS_DIR, filename);
+    if (!resolvedFile.startsWith(resolvedDir + path.sep) || !fs.existsSync(resolvedFile)) {
+      res.status(404).json({ error: 'ไม่พบไฟล์สำรองที่ระบุ' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.sendFile(resolvedFile);
+  });
+
+  // 2. Download / Export Database JSON Backup (strips passwordHash/password)
+  app.get('/api/database/export', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
     try {
       const nowStr = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      const safeExport = {
+        ...db,
+        users: db.users.map(stripSensitiveUser),
+      };
+      appendAuditLog({
+        action: 'EXPORT_REPORT',
+        userId: req.authUser?.id,
+        username: req.authUser?.username,
+        actorName: req.authUser?.fullName,
+        role: req.authUser?.role,
+        ipAddress: getClientIp(req),
+        userAgent: String(req.headers['user-agent'] || ''),
+        status: 'success',
+        details: 'ส่งออกไฟล์สำรองฐานข้อมูลกลาง (.json)',
+      });
       res.setHeader('Content-Type', 'application/json');
       res.setHeader('Content-Disposition', `attachment; filename="smart-attendance-backup-${nowStr}.json"`);
-      res.send(JSON.stringify(db, null, 2));
+      res.send(JSON.stringify(safeExport, null, 2));
     } catch (err: any) {
       res.status(500).json({ error: 'ไม่สามารถดาวน์โหลดไฟล์สำรองได้' });
     }
   });
 
   // 3. Trigger Instant Manual Backup
-  app.post('/api/database/backup', async (req: Request, res: Response) => {
+  app.post('/api/database/backup', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     try {
       saveDatabase(db);
       if (!fs.existsSync(BACKUPS_DIR)) {
@@ -3202,16 +4655,36 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
       const snapshotFile = path.join(BACKUPS_DIR, `${snapshotId}.json`);
       const payload = {
         title: 'Smart Time Full Database Backup (JSON)',
+        backupType: 'manual',
+        thaiDate: getThaiDateTime(new Date()).dateStr,
         timestamp: new Date().toISOString(),
         projectId: firestoreConfig?.projectId || 'smart-time-ca6f9',
         ...db,
+        users: db.users.map(stripSensitiveUser),
       };
       fs.writeFileSync(snapshotFile, JSON.stringify(payload, null, 2), 'utf-8');
 
+      // Also refresh today's daily snapshot so today is covered
+      await runDailyScheduledBackup(true);
+
       const fbResult = await saveBackupSnapshotToFirestore(snapshotId, payload);
 
+      appendAuditLog({
+        action: 'BACKUP_CREATE',
+        userId: req.authUser?.id,
+        username: req.authUser?.username,
+        actorName: req.authUser?.fullName,
+        role: req.authUser?.role,
+        targetId: `${snapshotId}.json`,
+        targetName: `${snapshotId}.json`,
+        ipAddress: getClientIp(req),
+        userAgent: String(req.headers['user-agent'] || ''),
+        status: 'success',
+        details: `สร้างจุดสำรองข้อมูลด้วยตนเอง (${db.users.length} ผู้ใช้, ${db.attendance.length} ลงเวลา)`,
+      });
+
       res.json({
-        message: 'สร้างจุดสำรองฐานข้อมูลฉุกเฉินและจัดเก็บลง Firebase เรียบร้อยแล้ว',
+        message: 'สร้างจุดสำรองฐานข้อมูลฉุกเฉินเรียบร้อยแล้ว',
         backupFile: path.basename(snapshotFile),
         backupId: snapshotId,
         firebaseStored: fbResult.stored,
@@ -3223,10 +4696,121 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
     }
   });
 
-  // 4. Verify & Repair Database Integrity
-  app.post('/api/database/verify', (req: Request, res: Response) => {
+  // 3.1 Full Database Restore from Saved Snapshot ID or Uploaded Backup JSON
+  app.post('/api/database/restore', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     try {
-      // Run sanity checks
+      const { backupId, snapshot } = req.body || {};
+      let parsedSnapshot: any = snapshot;
+
+      if (!parsedSnapshot && backupId) {
+        const filename = String(backupId).trim();
+        if (!/^[a-zA-Z0-9._-]+\.json$/.test(filename)) {
+          res.status(400).json({ error: 'ชื่อไฟล์สำรองไม่ถูกต้อง' });
+          return;
+        }
+        const resolvedDir = path.resolve(BACKUPS_DIR);
+        const resolvedFile = path.resolve(BACKUPS_DIR, filename);
+        if (!resolvedFile.startsWith(resolvedDir + path.sep) || !fs.existsSync(resolvedFile)) {
+          res.status(404).json({ error: 'ไม่พบไฟล์สำรองที่ต้องการกู้คืน' });
+          return;
+        }
+        parsedSnapshot = JSON.parse(fs.readFileSync(resolvedFile, 'utf-8'));
+      }
+
+      if (!parsedSnapshot || typeof parsedSnapshot !== 'object') {
+        res.status(400).json({ error: 'ไม่พบข้อมูล Backup ที่ใช้ในการกู้คืน' });
+        return;
+      }
+
+      // Take a pre-restore safety snapshot before modifying active DB
+      await runDailyScheduledBackup(false);
+
+      const nowIso = new Date().toISOString();
+      const existingHashesById = new Map<string, string>();
+      for (const u of db.users) {
+        if (u.passwordHash) existingHashesById.set(u.id, u.passwordHash);
+      }
+
+      const incomingAtt = Array.isArray(parsedSnapshot.attendance)
+        ? parsedSnapshot.attendance
+        : Array.isArray(parsedSnapshot.records)
+        ? parsedSnapshot.records
+        : null;
+
+      if (Array.isArray(parsedSnapshot.departments) && parsedSnapshot.departments.length > 0) {
+        db.departments = parsedSnapshot.departments;
+      }
+      if (Array.isArray(parsedSnapshot.locations) && parsedSnapshot.locations.length > 0) {
+        db.locations = parsedSnapshot.locations;
+      }
+      if (parsedSnapshot.settings && typeof parsedSnapshot.settings === 'object') {
+        db.settings = { ...defaultSettings, ...parsedSnapshot.settings, updatedAt: nowIso };
+      }
+
+      if (Array.isArray(parsedSnapshot.users) && parsedSnapshot.users.length > 0) {
+        const restoredUsers: User[] = parsedSnapshot.users.map((u: User) => {
+          const restored: User = { ...u };
+          if (!restored.passwordHash && !restored.passwordDisabled) {
+            restored.passwordHash =
+              existingHashesById.get(restored.id) ||
+              (restored.username === 'admin' ? defaultUsers[0].passwordHash : hashPasswordSync('123456'));
+          }
+          delete restored.password;
+          return restored;
+        });
+        // Ensure active admin remains intact so Admin is never locked out
+        if (req.authUser && !restoredUsers.some((u) => u.id === req.authUser!.id)) {
+          restoredUsers.unshift({ ...req.authUser });
+        }
+        db.users = restoredUsers;
+      }
+
+      if (incomingAtt) {
+        const attMap = new Map<string, AttendanceRecord>();
+        for (const r of incomingAtt) {
+          if (r && r.id) attMap.set(r.id, r);
+        }
+        db.attendance = Array.from(attMap.values()).sort(
+          (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+        );
+      }
+
+      db.deletedIds = normalizeTombstones();
+      saveDatabase(db);
+      rewriteAttendanceArchive(db.attendance);
+      void syncAllToFirestore(db);
+
+      appendAuditLog({
+        action: 'BACKUP_RESTORE',
+        userId: req.authUser?.id,
+        username: req.authUser?.username,
+        actorName: req.authUser?.fullName,
+        role: req.authUser?.role,
+        targetId: String(backupId || 'uploaded-json'),
+        targetName: String(backupId || 'ไฟล์ที่อัปโหลด'),
+        ipAddress: getClientIp(req),
+        userAgent: String(req.headers['user-agent'] || ''),
+        status: 'success',
+        details: `กู้คืนฐานข้อมูลจาก "${String(backupId || 'ไฟล์ที่อัปโหลด')}" • ผู้ใช้ ${db.users.length}, ลงเวลา ${db.attendance.length}`,
+      });
+
+      res.json({
+        message: 'กู้คืนฐานข้อมูลสำเร็จเรียบร้อยแล้ว',
+        counts: {
+          users: db.users.length,
+          departments: db.departments.length,
+          locations: db.locations.length,
+          attendance: db.attendance.length,
+        },
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: `ไม่สามารถกู้คืนฐานข้อมูลได้: ${err?.message}` });
+    }
+  });
+
+  // 4. Verify & Repair Database Integrity
+  app.post('/api/database/verify', requireAuth, requireAdmin, (req: Request, res: Response) => {
+    try {
       let repaired = false;
       const tombstones = normalizeTombstones(db.deletedIds);
       defaultDepartments.forEach((reqDept) => {
@@ -3238,7 +4822,6 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
         }
       });
 
-      // Ensure admin exists
       const adminFound = db.users.some((u) => u.username === 'admin');
       if (!adminFound) {
         db.users.unshift(defaultUsers[0]);

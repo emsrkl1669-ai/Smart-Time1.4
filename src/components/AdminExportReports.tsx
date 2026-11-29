@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { AttendanceRecord, Department } from '../types';
-import { FileSpreadsheet, FileText, Printer, Download, Filter, Calendar, Users, Building2, CheckCircle2 } from 'lucide-react';
+import { api } from '../services/api';
+import { FileSpreadsheet, FileText, Calendar, QrCode } from 'lucide-react';
 import { exportToExcel, exportToCSV, exportToPDF } from '../utils/export';
 import { getThaiDateTime, getThaiDateOffsetStr, getThaiMonthStartStr } from '../utils/thaiTime';
 
@@ -20,17 +21,14 @@ export const AdminExportReports: React.FC<AdminExportReportsProps> = ({
   const [endDate, setEndDate] = useState('');
   const [isExportingPdf, setIsExportingPdf] = useState(false);
 
-  // Bangkok GMT+7 Date calculation
   const todayStr = getThaiDateTime().dateStr;
   const sevenDaysAgo = getThaiDateOffsetStr(7);
   const firstDayOfMonth = getThaiMonthStartStr();
 
   const filteredRecords = records.filter((r) => {
-    // Role & Dept
     if (filterRole !== 'all' && r.userRole !== filterRole) return false;
     if (filterDept !== 'all' && r.departmentId !== filterDept) return false;
 
-    // Date
     if (dateRangeMode === 'today') {
       return r.date === todayStr;
     } else if (dateRangeMode === '7days') {
@@ -48,14 +46,18 @@ export const AdminExportReports: React.FC<AdminExportReportsProps> = ({
   const checkOutsCount = filteredRecords.filter((r) => r.type === 'check_out').length;
   const volunteersCount = filteredRecords.filter((r) => r.userRole === 'volunteer').length;
 
+  const filterSummary = `ช่วง: ${dateRangeMode}, บทบาท: ${filterRole}, แผนก: ${filterDept}`;
+
   const handleDownloadExcel = () => {
     const filename = `รายงานการลงเวลา_${getThaiDateTime().dateStr}.xlsx`;
     exportToExcel(filteredRecords, filename);
+    void api.logExportAudit('EXCEL', filteredRecords.length, filterSummary);
   };
 
   const handleDownloadCSV = () => {
     const filename = `รายงานการลงเวลา_${getThaiDateTime().dateStr}.csv`;
     exportToCSV(filteredRecords, filename);
+    void api.logExportAudit('CSV', filteredRecords.length, filterSummary);
   };
 
   const handlePrint = async () => {
@@ -63,6 +65,7 @@ export const AdminExportReports: React.FC<AdminExportReportsProps> = ({
     try {
       const filename = `รายงานการลงเวลา_${getThaiDateTime().dateStr}.pdf`;
       await exportToPDF(filteredRecords, filename, 'รายงานการลงเวลาเข้า-ออกงานและภารกิจ');
+      void api.logExportAudit('PDF_QR', filteredRecords.length, filterSummary);
     } finally {
       setIsExportingPdf(false);
     }
@@ -71,13 +74,18 @@ export const AdminExportReports: React.FC<AdminExportReportsProps> = ({
   return (
     <div className="bg-white rounded-3xl border border-slate-200 overflow-hidden shadow-xs p-3.5 sm:p-6 space-y-5 sm:space-y-6 w-full min-w-0">
       {/* Header */}
-      <div>
-        <h3 className="text-base sm:text-lg font-bold text-slate-800 flex items-center gap-2">
-          <FileSpreadsheet className="w-5 h-5 text-emerald-600" /> ดึงรายงานการลงเวลา & ส่งออกไฟล์ (Export Reports)
-        </h3>
-        <p className="text-xs text-slate-500 mt-0.5">
-          กรองข้อมูลตามช่วงเวลา แผนก และสิทธิ์ พร้อมดาวน์โหลดเป็นไฟล์ Excel (.xlsx), CSV หรือพิมพ์รายงาน PDF
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h3 className="text-base sm:text-lg font-bold text-slate-800 flex items-center gap-2">
+            <FileSpreadsheet className="w-5 h-5 text-emerald-600" /> ดึงรายงานการลงเวลา & ส่งออกไฟล์ (Export Reports)
+          </h3>
+          <p className="text-xs text-slate-500 mt-0.5">
+            ส่งออกไฟล์ Excel (.xlsx), CSV หรือ PDF พร้อมภาพถ่ายยืนยันตัวตน พิกัด GPS ลิงก์แผนที่ IP/อุปกรณ์ และ QR Verification Code
+          </p>
+        </div>
+        <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 text-indigo-700 border border-indigo-200 text-xs font-semibold self-start">
+          <QrCode className="w-4 h-4" /> มี QR Code ยืนยันในรายงาน PDF ทุกรายการ
+        </span>
       </div>
 
       {/* Filter Controls */}
@@ -86,51 +94,28 @@ export const AdminExportReports: React.FC<AdminExportReportsProps> = ({
           <span className="text-xs font-semibold text-slate-700 flex items-center gap-1">
             <Calendar className="w-3.5 h-3.5 text-slate-500" /> ช่วงเวลา:
           </span>
-          <button
-            type="button"
-            onClick={() => setDateRangeMode('today')}
-            className={`px-3 py-1.5 rounded-xl text-xs font-medium transition cursor-pointer ${
-              dateRangeMode === 'today' ? 'bg-indigo-600 text-white' : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
-            }`}
-          >
-            วันนี้
-          </button>
-          <button
-            type="button"
-            onClick={() => setDateRangeMode('7days')}
-            className={`px-3 py-1.5 rounded-xl text-xs font-medium transition cursor-pointer ${
-              dateRangeMode === '7days' ? 'bg-indigo-600 text-white' : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
-            }`}
-          >
-            7 วันล่าสุด
-          </button>
-          <button
-            type="button"
-            onClick={() => setDateRangeMode('month')}
-            className={`px-3 py-1.5 rounded-xl text-xs font-medium transition cursor-pointer ${
-              dateRangeMode === 'month' ? 'bg-indigo-600 text-white' : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
-            }`}
-          >
-            เดือนนี้
-          </button>
-          <button
-            type="button"
-            onClick={() => setDateRangeMode('all')}
-            className={`px-3 py-1.5 rounded-xl text-xs font-medium transition cursor-pointer ${
-              dateRangeMode === 'all' ? 'bg-indigo-600 text-white' : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
-            }`}
-          >
-            ทั้งหมด
-          </button>
-          <button
-            type="button"
-            onClick={() => setDateRangeMode('custom')}
-            className={`px-3 py-1.5 rounded-xl text-xs font-medium transition cursor-pointer ${
-              dateRangeMode === 'custom' ? 'bg-indigo-600 text-white' : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
-            }`}
-          >
-            กำหนดช่วงวันที่เอง
-          </button>
+          {(['today', '7days', 'month', 'all', 'custom'] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              onClick={() => setDateRangeMode(mode)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-medium transition cursor-pointer ${
+                dateRangeMode === mode
+                  ? 'bg-indigo-600 text-white'
+                  : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              {mode === 'today'
+                ? 'วันนี้'
+                : mode === '7days'
+                ? '7 วันล่าสุด'
+                : mode === 'month'
+                ? 'เดือนนี้'
+                : mode === 'all'
+                ? 'ทั้งหมด'
+                : 'กำหนดช่วงวันที่เอง'}
+            </button>
+          ))}
         </div>
 
         {dateRangeMode === 'custom' && (
@@ -156,28 +141,23 @@ export const AdminExportReports: React.FC<AdminExportReportsProps> = ({
           </div>
         )}
 
-        {/* Role & Dept filters */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
           <div>
-            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-              บทบาท / สิทธิ์
-            </label>
+            <label className="block text-[11px] font-semibold text-slate-600 mb-1">บทบาท / สิทธิ์</label>
             <select
               value={filterRole}
               onChange={(e) => setFilterRole(e.target.value)}
               className="w-full text-xs p-2 bg-white rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
             >
               <option value="all">ทั้งหมด (พนักงาน, อาสาสมัคร, Admin)</option>
-              <option value="employee">💼 เฉพาะพนักงาน</option>
-              <option value="volunteer">🤝 เฉพาะอาสาสมัคร</option>
-              <option value="admin">👑 เฉพาะผู้ดูแลระบบ</option>
+              <option value="employee">เฉพาะพนักงาน</option>
+              <option value="volunteer">เฉพาะอาสาสมัคร</option>
+              <option value="admin">เฉพาะผู้ดูแลระบบ</option>
             </select>
           </div>
 
           <div>
-            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-              กลุ่ม / แผนก
-            </label>
+            <label className="block text-[11px] font-semibold text-slate-600 mb-1">กลุ่ม / แผนก</label>
             <select
               value={filterDept}
               onChange={(e) => setFilterDept(e.target.value)}
@@ -215,7 +195,7 @@ export const AdminExportReports: React.FC<AdminExportReportsProps> = ({
         </div>
 
         <div className="bg-sky-50/60 p-3.5 rounded-2xl border border-sky-100 text-center">
-          <p className="text-[11px] text-sky-700 font-medium">รายการจิตอาสา</p>
+          <p className="text-[11px] text-sky-700 font-medium">รายการอาสาสมัคร</p>
           <p className="text-xl sm:text-2xl font-bold text-sky-900 mt-0.5">{volunteersCount}</p>
           <p className="text-[10px] text-sky-600/80">ภารกิจชุมชน</p>
         </div>
@@ -224,14 +204,13 @@ export const AdminExportReports: React.FC<AdminExportReportsProps> = ({
       {/* Action Download Buttons */}
       <div className="p-4 bg-gradient-to-r from-slate-900 to-indigo-950 text-white rounded-2xl flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="min-w-0">
-          <h4 className="font-bold text-sm sm:text-base">ดาวน์โหลดรายงานที่เลือกเป็นไฟล์</h4>
+          <h4 className="font-bold text-sm sm:text-base">ดาวน์โหลดรายงานมาตรฐานองค์กร</h4>
           <p className="text-xs text-slate-300">
-            สร้างไฟล์ Excel แท้ (.xlsx) หรือไฟล์ CSV ภาษาไทย ไม่เพี้ยน เปิดได้ในทุกอุปกรณ์
+            รวมรูปถ่าย, พิกัด GPS + แผนที่, IP Address, อุปกรณ์ และรหัสยืนยัน QR Code พร้อมบันทึก Audit Log อัตโนมัติ
           </p>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 w-full lg:w-auto shrink-0">
-          {/* Excel Button */}
           <button
             type="button"
             disabled={filteredRecords.length === 0}
@@ -242,7 +221,6 @@ export const AdminExportReports: React.FC<AdminExportReportsProps> = ({
             <span>ดาวน์โหลด Excel (.xlsx)</span>
           </button>
 
-          {/* CSV Button */}
           <button
             type="button"
             disabled={filteredRecords.length === 0}
@@ -253,20 +231,19 @@ export const AdminExportReports: React.FC<AdminExportReportsProps> = ({
             <span>ดาวน์โหลด CSV (.csv)</span>
           </button>
 
-          {/* Direct PDF Download Button */}
           <button
             type="button"
             disabled={filteredRecords.length === 0 || isExportingPdf}
             onClick={handlePrint}
             className="px-4 py-2.5 bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold rounded-xl flex items-center justify-center gap-1.5 transition shadow-sm active:scale-95 disabled:opacity-50 cursor-pointer"
           >
-            <FileText className="w-4 h-4 shrink-0" />
-            <span>{isExportingPdf ? 'กำลังสร้าง PDF...' : 'ดาวน์โหลด PDF (.pdf)'}</span>
+            <QrCode className="w-4 h-4 shrink-0" />
+            <span>{isExportingPdf ? 'กำลังสร้าง PDF + QR...' : 'ดาวน์โหลด PDF + QR'}</span>
           </button>
         </div>
       </div>
 
-      {/* Preview Table snippet */}
+      {/* Preview Table */}
       <div>
         <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider mb-2">
           ตัวอย่างข้อมูลที่จะส่งออก (แสดง 5 รายการแรก)
@@ -281,7 +258,7 @@ export const AdminExportReports: React.FC<AdminExportReportsProps> = ({
                 <th className="py-2.5 px-3">แผนก</th>
                 <th className="py-2.5 px-3">ประเภท</th>
                 <th className="py-2.5 px-3">สถานที่</th>
-                <th className="py-2.5 px-3">หมายเหตุ</th>
+                <th className="py-2.5 px-3">IP / QR Code</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -290,7 +267,7 @@ export const AdminExportReports: React.FC<AdminExportReportsProps> = ({
                   <td className="py-2 px-3 font-mono text-[11px]">{r.date} {r.time}</td>
                   <td className="py-2 px-3 font-medium text-slate-800">{r.userName}</td>
                   <td className="py-2 px-3 text-slate-600">
-                    {r.userRole === 'volunteer' ? 'อาสาสมัคร' : 'พนักงาน'}
+                    {r.userRole === 'volunteer' ? 'อาสาสมัคร' : r.userRole === 'admin' ? 'Admin' : 'พนักงาน'}
                   </td>
                   <td className="py-2 px-3 text-slate-600">{r.departmentName}</td>
                   <td className="py-2 px-3">
@@ -299,7 +276,10 @@ export const AdminExportReports: React.FC<AdminExportReportsProps> = ({
                     </span>
                   </td>
                   <td className="py-2 px-3 text-slate-500 max-w-[180px] truncate">{r.locationName}</td>
-                  <td className="py-2 px-3 text-slate-500 max-w-[140px] truncate">{r.note || '-'}</td>
+                  <td className="py-2 px-3 font-mono text-[10px] text-slate-500">
+                    <div>{r.ipAddress || '-'}</div>
+                    <div className="text-indigo-600">{r.qrVerificationCode || '-'}</div>
+                  </td>
                 </tr>
               ))}
             </tbody>

@@ -28,6 +28,9 @@ import {
   Clock,
   UserCheck,
   FileText,
+  Laptop,
+  Globe,
+  QrCode,
 } from 'lucide-react';
 import { api } from '../services/api';
 import { exportToExcel, exportToCSV, exportToPDF, triggerBrowserDownload } from '../utils/export';
@@ -350,9 +353,10 @@ export const AdminAttendanceTable: React.FC<AdminAttendanceTableProps> = ({
       const targetRecords = filteredRecords.length > 0 ? filteredRecords : records;
       const filename = `รายงานการลงเวลา_${getThaiDateTime().dateStr}.pdf`;
       await exportToPDF(targetRecords, filename, 'รายงานการลงเวลาเข้า-ออกงาน (Smart Time)');
+      void api.logExportAudit('PDF_QR', targetRecords.length, `ตารางลงเวลา (${filterRole}, ${dateFilterMode})`);
       setFeedbackToast({
         type: 'success',
-        message: `สร้างและดาวน์โหลดไฟล์ PDF เรียบร้อยแล้ว (${targetRecords.length} รายการ)`,
+        message: `สร้างและดาวน์โหลดไฟล์ PDF พร้อม QR Code เรียบร้อยแล้ว (${targetRecords.length} รายการ)`,
       });
       setTimeout(() => setFeedbackToast(null), 4000);
     } catch (err: any) {
@@ -366,13 +370,17 @@ export const AdminAttendanceTable: React.FC<AdminAttendanceTableProps> = ({
   };
 
   const handleExportExcelClick = () => {
+    const targetRecords = filteredRecords.length > 0 ? filteredRecords : records;
     const filename = `รายงานการลงเวลา_${getThaiDateTime().dateStr}.xlsx`;
-    exportToExcel(filteredRecords.length > 0 ? filteredRecords : records, filename);
+    exportToExcel(targetRecords, filename);
+    void api.logExportAudit('EXCEL', targetRecords.length, `ตารางลงเวลา (${filterRole}, ${dateFilterMode})`);
   };
 
   const handleExportCSVClick = () => {
+    const targetRecords = filteredRecords.length > 0 ? filteredRecords : records;
     const filename = `รายงานการลงเวลา_${getThaiDateTime().dateStr}.csv`;
-    exportToCSV(filteredRecords.length > 0 ? filteredRecords : records, filename);
+    exportToCSV(targetRecords, filename);
+    void api.logExportAudit('CSV', targetRecords.length, `ตารางลงเวลา (${filterRole}, ${dateFilterMode})`);
   };
 
   const handleDownloadPhoto = (rec: AttendanceRecord) => {
@@ -764,16 +772,17 @@ export const AdminAttendanceTable: React.FC<AdminAttendanceTableProps> = ({
               <th className="py-3 px-3">แผนก / สังกัด</th>
               <th className="py-3 px-3">ประเภท</th>
               <th className="py-3 px-3">วัน - เวลา</th>
-              <th className="py-3 px-3">สถานที่ / พิกัด</th>
+              <th className="py-3 px-3">สถานที่ / พิกัด / ที่อยู่</th>
+              <th className="py-3 px-3">อุปกรณ์ / IP / รหัสยืนยัน</th>
               <th className="py-3 px-3">หมายเหตุ / ภารกิจ</th>
               <th className="py-3 px-3">แจ้งเตือน LINE</th>
-              <th className="py-3 px-3 text-center">ลบ</th>
+              <th className="py-3 px-3 text-center">จัดการ</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
             {records.length === 0 ? (
               <tr>
-                <td colSpan={9} className="py-12 px-4 text-center">
+                <td colSpan={10} className="py-12 px-4 text-center">
                   <div className="max-w-md mx-auto space-y-3">
                     <div className="w-14 h-14 mx-auto rounded-2xl bg-emerald-100 flex items-center justify-center text-emerald-600 shadow-2xs">
                       <CheckCircle2 className="w-7 h-7" />
@@ -802,7 +811,7 @@ export const AdminAttendanceTable: React.FC<AdminAttendanceTableProps> = ({
               </tr>
             ) : filteredRecords.length === 0 ? (
               <tr>
-                <td colSpan={9} className="py-12 text-center text-slate-400">
+                <td colSpan={10} className="py-12 text-center text-slate-400">
                   ไม่พบรายการลงเวลาตามเงื่อนไขที่กำหนด
                 </td>
               </tr>
@@ -879,14 +888,14 @@ export const AdminAttendanceTable: React.FC<AdminAttendanceTableProps> = ({
                     </td>
 
                     {/* Location */}
-                    <td className="py-2.5 px-3 max-w-[200px]">
+                    <td className="py-2.5 px-3 max-w-[220px]">
                       <button
                         type="button"
                         onClick={() =>
                           setSelectedLocation({
                             lat: r.latitude,
                             lng: r.longitude,
-                            name: r.locationName,
+                            name: r.address || r.locationName,
                             userName: r.userName,
                             time: `${r.date} ${r.time}`,
                           })
@@ -894,8 +903,11 @@ export const AdminAttendanceTable: React.FC<AdminAttendanceTableProps> = ({
                         className="text-left text-slate-600 hover:text-sky-600 transition flex items-start gap-1 group cursor-pointer"
                       >
                         <MapPin className="w-3.5 h-3.5 text-sky-500 shrink-0 mt-0.5 group-hover:scale-110" />
-                        <span className="line-clamp-2">{r.locationName}</span>
+                        <span className="line-clamp-2">{r.address || r.locationName}</span>
                       </button>
+                      <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                        {Number.isFinite(Number(r.latitude)) ? Number(r.latitude).toFixed(5) : '-'}, {Number.isFinite(Number(r.longitude)) ? Number(r.longitude).toFixed(5) : '-'}
+                      </div>
                       {r.workLocationName && (
                         <div className="text-[10px] text-indigo-700 font-medium flex items-center gap-1 mt-0.5">
                           <span className="truncate max-w-[140px]">🎯 {r.workLocationName}</span>
@@ -904,6 +916,24 @@ export const AdminAttendanceTable: React.FC<AdminAttendanceTableProps> = ({
                               ({r.isWithinGeofence ? '✓' : '⚠️'} {r.distanceFromLocationMeters ? `${r.distanceFromLocationMeters}ม.` : ''})
                             </span>
                           )}
+                        </div>
+                      )}
+                    </td>
+
+                    {/* Device / IP / Verification */}
+                    <td className="py-2.5 px-3 max-w-[190px] text-[10px] space-y-1">
+                      <div className="flex items-center gap-1 text-slate-700 font-medium truncate" title={r.deviceInfo || r.deviceOs || ''}>
+                        <Laptop className="w-3 h-3 text-slate-400 shrink-0" />
+                        <span className="truncate">{r.deviceInfo || r.deviceOs || 'ไม่ระบุอุปกรณ์'}</span>
+                      </div>
+                      <div className="flex items-center gap-1 font-mono text-slate-500">
+                        <Globe className="w-3 h-3 text-slate-400 shrink-0" />
+                        <span>{r.ipAddress || '-'}</span>
+                      </div>
+                      {r.qrVerificationCode && (
+                        <div className="inline-flex items-center gap-1 font-mono text-[9px] bg-indigo-50 text-indigo-700 border border-indigo-200 px-1.5 py-0.5 rounded">
+                          <QrCode className="w-2.5 h-2.5 shrink-0" />
+                          <span className="truncate max-w-[125px]">{r.qrVerificationCode}</span>
                         </div>
                       )}
                     </td>
@@ -1021,10 +1051,30 @@ export const AdminAttendanceTable: React.FC<AdminAttendanceTableProps> = ({
             </div>
 
             <div className="p-3.5 sm:px-6 bg-slate-50 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 shrink-0">
-              <div className="text-xs text-slate-500 font-mono">
-                GPS: {Number.isFinite(Number(selectedPhotoRecord.latitude)) ? Number(selectedPhotoRecord.latitude).toFixed(6) : '-'}, {Number.isFinite(Number(selectedPhotoRecord.longitude)) ? Number(selectedPhotoRecord.longitude).toFixed(6) : '-'}
+              <div className="text-[11px] text-slate-600 space-y-0.5">
+                <div className="font-mono">
+                  GPS: {Number.isFinite(Number(selectedPhotoRecord.latitude)) ? Number(selectedPhotoRecord.latitude).toFixed(6) : '-'}, {Number.isFinite(Number(selectedPhotoRecord.longitude)) ? Number(selectedPhotoRecord.longitude).toFixed(6) : '-'}
+                  {selectedPhotoRecord.address && ` • ที่อยู่: ${selectedPhotoRecord.address}`}
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-500">
+                  <span>อุปกรณ์: {selectedPhotoRecord.deviceInfo || selectedPhotoRecord.deviceOs || '-'}</span>
+                  <span>• IP: <span className="font-mono">{selectedPhotoRecord.ipAddress || '-'}</span></span>
+                  {selectedPhotoRecord.qrVerificationCode && (
+                    <span className="font-mono text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded border border-indigo-200">
+                      QR Verify: {selectedPhotoRecord.qrVerificationCode}
+                    </span>
+                  )}
+                </div>
               </div>
               <div className="flex items-center gap-2">
+                <a
+                  href={`https://www.google.com/maps?q=${selectedPhotoRecord.latitude},${selectedPhotoRecord.longitude}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-3 py-2 bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 text-xs font-semibold rounded-xl transition flex items-center gap-1"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" /> แผนที่
+                </a>
                 <button
                   type="button"
                   onClick={() => handleDownloadPhoto(selectedPhotoRecord)}
