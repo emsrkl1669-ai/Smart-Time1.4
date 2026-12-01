@@ -1,5 +1,18 @@
 import React, { useState, useEffect } from 'react';
-import { User, Department, Role, WorkLocation, UserDocument } from '../types';
+import {
+  User,
+  Department,
+  Role,
+  WorkLocation,
+  UserDocument,
+  isAdminRole,
+  isSuperAdminRole,
+  isVolunteerRole,
+  normalizeRole,
+  hasVolunteerPositionPrefix,
+  canManageTargetRole,
+  getRoleLabelThai,
+} from '../types';
 import { triggerBrowserDownload } from '../utils/export';
 import { getThaiDateTime } from '../utils/thaiTime';
 import {
@@ -25,6 +38,7 @@ import {
   Database,
   Smartphone,
   Lock,
+  Unlock,
   Eye,
   EyeOff,
   QrCode,
@@ -42,6 +56,7 @@ import {
 import { api, getPublicAppUrl, copyTextToClipboard, normalizeIdentifier, normalizePassword } from '../services/api';
 
 interface AdminUserManagementProps {
+  currentUser?: User | null;
   users: User[];
   departments: Department[];
   locations?: WorkLocation[];
@@ -80,12 +95,15 @@ export const POSITION_PRESETS = [
 ];
 
 export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
+  currentUser,
   users,
   departments,
   locations = [],
   onRefresh,
   onShareUser,
 }) => {
+  const actorRole = normalizeRole(currentUser?.role || 'ROLE_ADMIN');
+  const actorIsSuperAdmin = isSuperAdminRole(actorRole);
   // Always guarantee the 9 required departments in order, merged with custom ones
   const allDepartments = React.useMemo(() => {
     const list: Department[] = [];
@@ -132,7 +150,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
     username: '',
     password: '',
     fullName: '',
-    role: 'employee' as Role,
+    role: 'ROLE_EMPLOYEE' as Role,
     departmentId: 'dep_ems_rescue',
     position: '',
     assignedLocationId: '',
@@ -187,7 +205,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
     const headers = ['ลำดับ', 'รหัสพนักงาน', 'ชื่อ-นามสกุล', 'สิทธิ์/บทบาท', 'กลุ่ม/แผนก', 'ตำแหน่ง', 'เบอร์โทรศัพท์', 'Username', 'รหัสผ่าน', 'จุดปฏิบัติงาน'];
     const rows = users.map((u, i) => {
       const pw = passwordsMap[u.id] || 'เข้ารหัสด้วย bcrypt (รีเซ็ตได้)';
-      const roleThai = u.role === 'admin' ? 'ผู้ดูแลระบบ' : u.role === 'volunteer' ? 'อาสาสมัคร' : 'พนักงาน';
+      const roleThai = getRoleLabelThai(u.role);
       return [
         i + 1,
         `"${u.employeeCode || ''}"`,
@@ -248,32 +266,6 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
     if (csvPreviewRows.length === 0) return;
     setIsImportingCsv(true);
     try {
-      const staffUsernames: Record<number, { username: string; code: string }> = {
-        1: { username: 'sataporn', code: '01' },
-        2: { username: 'admin', code: '03' },
-        3: { username: 'aleena', code: '04' },
-        4: { username: 'bantitta', code: '05' },
-        5: { username: 'mueanruethai', code: '06' },
-        6: { username: 'chayanit', code: '07' },
-        7: { username: 'sakorn', code: '001' },
-        8: { username: 'surachai403', code: '003-403' },
-        9: { username: 'prasert', code: '004-401' },
-        10: { username: 'wuttichai402', code: '006-402' },
-        11: { username: 'narapong402', code: '402' },
-        12: { username: 'kritsada404', code: '005-404' },
-        13: { username: 'sutthiphong401', code: '404' },
-        14: { username: 'sitthisak405', code: '007-405' },
-        15: { username: 'thanakorn405', code: '405' },
-        16: { username: 'anan403', code: '403' },
-        17: { username: 'samart401', code: '401' },
-        18: { username: 'phitsamai', code: '07' },
-        19: { username: 'kanokwan', code: '06' },
-        20: { username: 'boonmee', code: '08' },
-        21: { username: 'yongyos', code: '09' },
-        22: { username: 'surapol400', code: '400' },
-        23: { username: 'chayanan404', code: '404' },
-      };
-
       const payload = csvPreviewRows.map((row) => {
         const num = parseInt(row[0], 10);
         const fullName = (row[1] || '').replace(/\s+/g, ' ').trim();
@@ -326,28 +318,36 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
           departmentName = 'กู้ภัย';
         }
 
-        let role: Role = 'employee';
-        let username = '';
+        const strippedName = fullName
+          .replace(/^(?:ว่าที่\s*ร\.ต\.|ว่าที่ร้อยตรี|ด\.ต\.|ร\.ต\.ต\.|ร\.ต\.ท\.|ร\.ต\.อ\.|พ\.ต\.ต\.|นายแพทย์|แพทย์หญิง|นางสาว|น\.ส\.|นาง|นาย|ด\.ช\.|ด\.ญ\.)\s*/u, '')
+          .replace(/\([^)]*\)/g, '')
+          .trim();
+        const firstName = (strippedName.split(/\s+/)[0] || strippedName || `user${num || 1}`).trim();
+
+        let role: Role = 'ROLE_EMPLOYEE';
+        let username = firstName;
         let employeeCode = code;
+        let defaultPassword = '1234';
 
         if (num === 2 || fullName.includes('กริชพิพัฒน์')) {
-          role = 'admin';
-          username = 'admin';
+          role = 'ROLE_SUPER_ADMIN';
+          username = 'kritpipat';
           employeeCode = code || '03';
-        } else if (num >= 24) {
-          role = 'volunteer';
+          defaultPassword = 'Krit@2026';
+        } else if (fullName.includes('ศาตพร')) {
+          role = 'ROLE_ADMIN';
+          employeeCode = code || '01';
+        } else if (fullName.includes('อลีนา')) {
+          role = 'ROLE_ADMIN';
+          employeeCode = code || '05';
+        } else if (hasVolunteerPositionPrefix(position) || num >= 24) {
+          role = 'ROLE_VOLUNTEER';
           const matchCallsign = position.match(/\d{3}/);
           const callsign = matchCallsign ? matchCallsign[0] : num;
-          username = `vol${callsign}`;
           employeeCode = `VOL-${callsign}`;
-        } else if (staffUsernames[num]) {
-          role = 'employee';
-          username = staffUsernames[num].username;
-          employeeCode = code || staffUsernames[num].code;
         } else {
-          role = 'employee';
-          username = `user${num || Math.floor(100 + Math.random() * 900)}`;
-          employeeCode = `EMP-${String(num || 1).padStart(3, '0')}`;
+          role = 'ROLE_EMPLOYEE';
+          employeeCode = code || `EMP-${String(num || 1).padStart(3, '0')}`;
         }
 
         return {
@@ -359,7 +359,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
           role,
           username,
           employeeCode,
-          password: '123456',
+          password: defaultPassword,
         };
       });
 
@@ -457,7 +457,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
       u.phoneNumber.includes(searchQuery) ||
       (u.position && u.position.toLowerCase().includes(searchQuery.toLowerCase()));
 
-    const matchesRole = filterRole === 'all' || u.role === filterRole;
+    const matchesRole = filterRole === 'all' || normalizeRole(u.role) === filterRole;
     const matchesDept = filterDepartment === 'all' || u.departmentId === filterDepartment;
 
     return matchesQuery && matchesRole && matchesDept;
@@ -469,7 +469,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
       username: '',
       password: '',
       fullName: '',
-      role: 'employee',
+      role: 'ROLE_EMPLOYEE',
       departmentId: allDepartments[0]?.id || 'dep_ems_rescue',
       position: '',
       assignedLocationId: '',
@@ -485,12 +485,16 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
 
   // Open Edit User
   const handleOpenEditUser = (user: User) => {
+    if (!canManageTargetRole(actorRole, user.role)) {
+      setActionError('ท่านไม่มีสิทธิ์เข้าถึงข้อมูลนี้');
+      return;
+    }
     setEditingUser(user);
     setUserFormData({
       username: user.username,
       password: '', // Leave blank if no change
       fullName: user.fullName,
-      role: user.role,
+      role: normalizeRole(user.role, user.position),
       departmentId: user.departmentId || allDepartments[0]?.id || 'dep_ems_rescue',
       position: user.position || '',
       assignedLocationId: user.assignedLocationId || '',
@@ -527,12 +531,16 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
   };
 
   const handleToggleUserStatus = async (user: User) => {
-    if (user.username === 'admin') return;
+    if (isSuperAdminRole(user.role) || user.id === 'usr_admin' || user.username === 'กริชพิพัฒน์' || user.username === 'kritpipat') return;
+    if (!canManageTargetRole(actorRole, user.role)) {
+      setActionError('ท่านไม่มีสิทธิ์เข้าถึงข้อมูลนี้');
+      return;
+    }
     const nextStatus = user.status === 'active' ? 'inactive' : 'active';
     setIsLoading(true);
     setActionError(null);
     try {
-      await api.updateUser(user.id, { status: nextStatus });
+      await api.updateUser(user.id, { status: nextStatus, is_active: nextStatus === 'active' });
       setCopiedToast(
         nextStatus === 'inactive'
           ? `ระงับสิทธิ์การเข้าใช้งานของ "${user.fullName}" แล้ว`
@@ -542,6 +550,25 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
       onRefresh();
     } catch (err: any) {
       setActionError(err?.message || 'เปลี่ยนสถานะไม่สำเร็จ');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleUnlockUser = async (user: User) => {
+    if (!canManageTargetRole(actorRole, user.role)) {
+      setActionError('ท่านไม่มีสิทธิ์เข้าถึงข้อมูลนี้');
+      return;
+    }
+    setIsLoading(true);
+    setActionError(null);
+    try {
+      await api.unlockUser(user.id);
+      setCopiedToast(`ปลดล็อกบัญชี "${user.fullName}" เรียบร้อยแล้ว`);
+      setTimeout(() => setCopiedToast(null), 3500);
+      onRefresh();
+    } catch (err: any) {
+      setActionError(err?.message || 'ไม่สามารถปลดล็อกบัญชีได้');
     } finally {
       setIsLoading(false);
     }
@@ -620,8 +647,12 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
 
   // Delete User
   const handleDeleteUser = (user: User) => {
-    if (user.username === 'admin') {
-      setActionError('ไม่สามารถลบบัญชีผู้ดูแลระบบหลัก (Admin) ได้');
+    if (isSuperAdminRole(user.role) || user.id === 'usr_admin' || user.username === 'กริชพิพัฒน์' || user.username === 'kritpipat') {
+      setActionError('ไม่สามารถลบบัญชี Super Admin ได้');
+      return;
+    }
+    if (!canManageTargetRole(actorRole, user.role)) {
+      setActionError('ท่านไม่มีสิทธิ์เข้าถึงข้อมูลนี้');
       return;
     }
     setActionError(null);
@@ -825,9 +856,10 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                 className="w-full lg:w-auto px-3 py-2 text-xs sm:text-sm bg-white rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500 text-slate-700"
               >
                 <option value="all">ทุกสิทธิ์ / ทุกบทบาท</option>
-                <option value="admin">👑 ผู้ดูแลระบบ (Admin)</option>
-                <option value="employee">💼 พนักงาน (Employee)</option>
-                <option value="volunteer">🤝 อาสาสมัคร (Volunteer)</option>
+                <option value="ROLE_SUPER_ADMIN">🛡️ Super Admin</option>
+                <option value="ROLE_ADMIN">👑 ผู้ดูแลระบบ (Admin)</option>
+                <option value="ROLE_EMPLOYEE">💼 พนักงาน (Employee)</option>
+                <option value="ROLE_VOLUNTEER">🤝 อาสาสมัคร (Volunteer)</option>
               </select>
 
               <select
@@ -908,35 +940,45 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
 
           {/* Role Permissions Summary Matrix */}
           {showRoleMatrix && (
-            <div className="mx-4 mb-3 p-4 rounded-2xl bg-slate-50 border border-slate-200 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <div className="mx-4 mb-3 p-4 rounded-2xl bg-slate-50 border border-slate-200 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3 text-xs">
+              <div className="p-3 bg-white rounded-xl border border-purple-200 space-y-1.5">
+                <div className="font-bold text-purple-800 flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4" /> Super Admin (ROLE_SUPER_ADMIN)
+                </div>
+                <ul className="text-[11px] text-slate-600 space-y-1 list-disc list-inside">
+                  <li>สิทธิ์สูงสุด ดูแล Admin พนักงาน และอาสาสมัครทุกคน</li>
+                  <li>รีเซ็ตรหัสผ่าน ปลดล็อกบัญชี และตั้งค่าระบบทั้งหมด</li>
+                  <li>ตรวจสอบ Audit Log สำรอง/กู้คืนฐานข้อมูล 365 วัน</li>
+                </ul>
+              </div>
               <div className="p-3 bg-white rounded-xl border border-amber-200 space-y-1.5">
                 <div className="font-bold text-amber-800 flex items-center gap-1.5">
-                  <Shield className="w-4 h-4" /> ผู้ดูแลระบบ (Admin)
+                  <Shield className="w-4 h-4" /> Admin (ROLE_ADMIN)
                 </div>
                 <ul className="text-[11px] text-slate-600 space-y-1 list-disc list-inside">
                   <li>ดูข้อมูลลงเวลา รูปถ่าย GPS IP และแผนที่ทุกคนแบบ Real-Time</li>
-                  <li>เพิ่ม แก้ไข ลบ รีเซ็ต/ลบรหัสผ่าน ระงับผู้ใช้ และกำหนดสิทธิ์</li>
-                  <li>สำรอง/กู้คืนฐานข้อมูล 365 วัน ตรวจสอบ Audit Log และส่งออกรายงาน QR</li>
+                  <li>จัดการ รีเซ็ตรหัสผ่าน และปลดล็อกบัญชีพนักงาน/อาสาสมัคร</li>
+                  <li>สำรอง/กู้คืนฐานข้อมูล และส่งออกรายงาน Excel/PDF QR</li>
                 </ul>
               </div>
               <div className="p-3 bg-white rounded-xl border border-indigo-200 space-y-1.5">
                 <div className="font-bold text-indigo-800 flex items-center gap-1.5">
-                  <Briefcase className="w-4 h-4" /> พนักงาน (Employee)
+                  <Briefcase className="w-4 h-4" /> พนักงาน (ROLE_EMPLOYEE)
                 </div>
                 <ul className="text-[11px] text-slate-600 space-y-1 list-disc list-inside">
-                  <li>ลงเวลาเข้า-ออกงานพร้อมกล้องสดและพิกัด GPS เท่านั้น</li>
-                  <li>ดูประวัติการลงเวลาเฉพาะของตนเอง (แยกสิทธิ์เด็ดขาด)</li>
-                  <li>แก้ไขข้อมูลส่วนตัวและอัปโหลดเอกสารประจำตัวเข้า Cloud</li>
+                  <li>Check In / Check Out พร้อมกล้องเซลฟี่และพิกัด GPS</li>
+                  <li>ดูรายงานประวัติการลงเวลาเฉพาะของตนเอง (View Own Report)</li>
+                  <li>เปลี่ยนรหัสผ่านและอัปโหลดเอกสารประจำตัวเข้า Cloud</li>
                 </ul>
               </div>
               <div className="p-3 bg-white rounded-xl border border-emerald-200 space-y-1.5">
                 <div className="font-bold text-emerald-800 flex items-center gap-1.5">
-                  <HeartHandshake className="w-4 h-4" /> อาสาสมัคร (Volunteer)
+                  <HeartHandshake className="w-4 h-4" /> อาสาสมัคร (ROLE_VOLUNTEER)
                 </div>
                 <ul className="text-[11px] text-slate-600 space-y-1 list-disc list-inside">
-                  <li>ลงเวลาและบันทึกภารกิจอาสาสมัครพร้อมรูปถ่ายและพิกัด GPS</li>
-                  <li>ดูประวัติการลงเวลาและภารกิจเฉพาะของตนเอง</li>
-                  <li>แก้ไขข้อมูลส่วนตัวและอัปโหลดเอกสาร/บัตรอาสาสมัคร</li>
+                  <li>Check In / Check Out + Selfie + บันทึกภารกิจอาสาสมัคร</li>
+                  <li>ดูประวัติการลงเวลาและภารกิจของตนเอง (Own History)</li>
+                  <li>ตำแหน่งที่ขึ้นต้น อาสากู้ชีพ / อาสากู้ภัย กำหนดสิทธิ์ให้อัตโนมัติ</li>
                 </ul>
               </div>
             </div>
@@ -999,8 +1041,10 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                   </tr>
                 ) : (
                   filteredUsers.map((user) => {
-                    const isVolunteer = user.role === 'volunteer';
-                    const isAdmin = user.role === 'admin';
+                    const isSuperAdmin = isSuperAdminRole(user.role);
+                    const isVolunteer = isVolunteerRole(user.role);
+                    const isAdmin = isAdminRole(user.role);
+                    const canManage = canManageTargetRole(actorRole, user.role);
                     return (
                       <tr key={user.id} className="hover:bg-slate-50/70 transition">
                         {/* Name & Username */}
@@ -1097,7 +1141,9 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                         <td className="py-3 px-4">
                           <span
                             className={`px-2.5 py-1 rounded-full text-[11px] font-semibold inline-flex items-center gap-1 ${
-                              isAdmin
+                              isSuperAdmin
+                                ? 'bg-purple-100 text-purple-800'
+                                : isAdmin
                                 ? 'bg-amber-100 text-amber-800'
                                 : isVolunteer
                                 ? 'bg-emerald-100 text-emerald-800'
@@ -1107,7 +1153,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                             {isAdmin && <Shield className="w-3 h-3" />}
                             {isVolunteer && <HeartHandshake className="w-3 h-3" />}
                             {!isAdmin && !isVolunteer && <Briefcase className="w-3 h-3" />}
-                            {isAdmin ? 'ผู้ดูแลระบบ' : isVolunteer ? 'อาสาสมัคร' : 'พนักงาน'}
+                            {getRoleLabelThai(user.role)}
                           </span>
                         </td>
 
@@ -1152,15 +1198,28 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
 
                         {/* Status */}
                         <td className="py-3 px-4">
-                          <span
-                            className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
-                              user.status === 'active'
-                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                : 'bg-rose-50 text-rose-700 border border-rose-200'
-                            }`}
-                          >
-                            {user.status === 'active' ? 'ใช้งานปกติ' : 'ระงับการใช้งาน'}
-                          </span>
+                          <div className="flex flex-col items-start gap-1">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
+                                user.status === 'active'
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                  : 'bg-rose-50 text-rose-700 border border-rose-200'
+                              }`}
+                            >
+                              {user.status === 'active' ? 'ใช้งานปกติ' : 'ระงับการใช้งาน'}
+                            </span>
+                            {user.account_locked && (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-100 text-rose-800 border border-rose-300 inline-flex items-center gap-1">
+                                <Lock className="w-2.5 h-2.5" />
+                                ถูกล็อก ({user.login_attempt || 0} ครั้ง)
+                              </span>
+                            )}
+                            {user.password_changed === false && (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-700 border border-amber-200">
+                                รอเปลี่ยนรหัสผ่านแรกเข้า
+                              </span>
+                            )}
+                          </div>
                         </td>
 
                         {/* Actions */}
@@ -1176,6 +1235,18 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                                 <QrCode className="w-4 h-4 text-emerald-600" />
                               </button>
                             )}
+                            {user.account_locked && canManage && (
+                              <button
+                                type="button"
+                                onClick={() => handleUnlockUser(user)}
+                                disabled={isLoading}
+                                className="px-2 py-1 text-[10px] font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg transition flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                                title="ปลดล็อกบัญชีที่ล็อกจากการกรอกรหัสผิดเกิน 5 ครั้ง"
+                              >
+                                <Unlock className="w-3.5 h-3.5" />
+                                <span>ปลดล็อก</span>
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => {
@@ -1183,8 +1254,9 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                                 setResetPasswordInput('');
                                 setResetError(null);
                               }}
-                              className="p-1.5 text-slate-400 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition cursor-pointer"
-                              title="เปลี่ยน / รีเซ็ตรหัสผ่าน"
+                              disabled={!canManage}
+                              className="p-1.5 text-slate-400 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition disabled:opacity-30 disabled:hover:bg-transparent cursor-pointer"
+                              title={canManage ? 'เปลี่ยน / รีเซ็ตรหัสผ่าน' : 'ท่านไม่มีสิทธิ์จัดการบัญชีระดับนี้'}
                             >
                               <Key className="w-4 h-4" />
                             </button>
@@ -1194,7 +1266,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                                 setActionError(null);
                                 setRemovePasswordUser(user);
                               }}
-                              disabled={user.role === 'admin' || user.username === 'admin' || Boolean(user.passwordDisabled)}
+                              disabled={!canManage || isAdmin || Boolean(user.passwordDisabled)}
                               className="p-1.5 text-slate-400 hover:text-orange-600 hover:bg-orange-50 rounded-lg transition disabled:opacity-30 disabled:hover:bg-transparent cursor-pointer"
                               title={user.passwordDisabled ? 'ลบรหัสผ่านแล้ว' : 'ลบรหัสผ่าน (บังคับไม่ให้เข้าสู่ระบบ)'}
                             >
@@ -1203,7 +1275,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                             <button
                               type="button"
                               onClick={() => handleToggleUserStatus(user)}
-                              disabled={user.username === 'admin' || isLoading}
+                              disabled={!canManage || isSuperAdmin || user.username === 'kritpipat' || isLoading}
                               className={`p-1.5 rounded-lg transition disabled:opacity-30 disabled:hover:bg-transparent cursor-pointer ${
                                 user.status === 'active'
                                   ? 'text-slate-400 hover:text-rose-600 hover:bg-rose-50'
@@ -1216,7 +1288,8 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                             <button
                               type="button"
                               onClick={() => handleOpenEditUser(user)}
-                              className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition cursor-pointer"
+                              disabled={!canManage}
+                              className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition disabled:opacity-30 disabled:hover:bg-transparent cursor-pointer"
                               title="แก้ไขข้อมูล"
                             >
                               <Edit className="w-4 h-4" />
@@ -1224,7 +1297,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                             <button
                               type="button"
                               onClick={() => handleDeleteUser(user)}
-                              disabled={user.username === 'admin'}
+                              disabled={!canManage || isSuperAdmin || user.username === 'kritpipat'}
                               className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition disabled:opacity-30 disabled:hover:bg-transparent cursor-pointer"
                               title="ลบผู้ใช้"
                             >
@@ -1400,9 +1473,14 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                     onChange={(e) => setUserFormData({ ...userFormData, role: e.target.value as Role })}
                     className="w-full text-xs sm:text-sm p-2.5 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                   >
-                    <option value="employee">💼 พนักงาน</option>
-                    <option value="volunteer">🤝 อาสาสมัคร</option>
-                    <option value="admin">👑 ผู้ดูแลระบบ</option>
+                    <option value="ROLE_EMPLOYEE">💼 พนักงาน (ROLE_EMPLOYEE)</option>
+                    <option value="ROLE_VOLUNTEER">🤝 อาสาสมัคร (ROLE_VOLUNTEER)</option>
+                    {actorIsSuperAdmin && (
+                      <>
+                        <option value="ROLE_ADMIN">👑 ผู้ดูแลระบบ (ROLE_ADMIN)</option>
+                        <option value="ROLE_SUPER_ADMIN">🛡️ Super Admin (ROLE_SUPER_ADMIN)</option>
+                      </>
+                    )}
                   </select>
                 </div>
 
@@ -1762,7 +1840,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                   required
                   value={resetPasswordInput}
                   onChange={(e) => setResetPasswordInput(e.target.value)}
-                  placeholder="เช่น 123456 หรือรหัสผ่านใหม่"
+                  placeholder="เช่น 1234 หรือรหัสผ่านใหม่"
                   className="w-full text-xs sm:text-sm p-2.5 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                 />
                 <p className="text-[10px] text-slate-500 mt-1">

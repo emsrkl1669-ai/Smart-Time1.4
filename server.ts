@@ -7,6 +7,7 @@ import dotenv from 'dotenv';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import {
+  Role,
   User,
   UserDocument,
   Department,
@@ -17,6 +18,13 @@ import {
   AuditAction,
   AuditLogEntry,
   BackupSnapshotInfo,
+  ROLE_PERMISSIONS,
+  normalizeRole,
+  inferRoleFromPosition,
+  isAdminRole,
+  isSuperAdminRole,
+  canManageTargetRole,
+  getRoleLabelThai,
 } from './src/types.js';
 import { getThaiDateTime } from './src/utils/thaiTime.js';
 
@@ -161,15 +169,20 @@ function loadOrCreateJwtKeys(): { accessSecret: string; refreshSecret: string } 
 const JWT_KEYS = loadOrCreateJwtKeys();
 const JWT_ACCESS_SECRET = JWT_KEYS.accessSecret;
 const JWT_REFRESH_SECRET = JWT_KEYS.refreshSecret;
-const ACCESS_TOKEN_EXPIRES_IN = (process.env.JWT_EXPIRES_IN || '15m').trim();
-const REFRESH_TOKEN_EXPIRES_IN = (process.env.JWT_REFRESH_EXPIRES_IN || '7d').trim();
-const SESSION_TIMEOUT_MINUTES = Math.max(5, Number(process.env.SESSION_TIMEOUT_MINUTES || 120) || 120);
+const ACCESS_TOKEN_EXPIRES_IN = (process.env.JWT_EXPIRES_IN || '8h').trim();
+const REFRESH_TOKEN_EXPIRES_IN = (process.env.JWT_REFRESH_EXPIRES_IN || '30d').trim();
+const SESSION_TIMEOUT_MINUTES = Math.max(5, Number(process.env.SESSION_TIMEOUT_MINUTES || 480) || 480);
 const SESSION_TIMEOUT_MS = SESSION_TIMEOUT_MINUTES * 60 * 1000;
-const ACCESS_TOKEN_SECONDS = 15 * 60;
-const BCRYPT_ROUNDS = 10;
+const ACCESS_TOKEN_SECONDS = 8 * 3600;
+const BCRYPT_ROUNDS = 12;
+const MAX_LOGIN_ATTEMPTS = 5;
 
 function isBcryptHash(value: unknown): value is string {
   return typeof value === 'string' && /^\$2[aby]\$\d{2}\$.{53}$/.test(value);
+}
+
+function isBcrypt12Hash(value: unknown): value is string {
+  return typeof value === 'string' && /^\$2[aby]\$12\$.{53}$/.test(value);
 }
 
 function hashPasswordSync(plain: string): string {
@@ -180,9 +193,102 @@ async function hashPassword(plain: string): Promise<string> {
   return bcrypt.hash(plain, BCRYPT_ROUNDS);
 }
 
+function hashTokenSha256(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+const THAI_TRANSLIT_MAP: Record<string, string> = {
+  'ก': 'k', 'ข': 'kh', 'ฃ': 'kh', 'ค': 'kh', 'ฅ': 'kh', 'ฆ': 'kh', 'ง': 'ng',
+  'จ': 'j', 'ฉ': 'ch', 'ช': 'ch', 'ซ': 's', 'ฌ': 'ch', 'ญ': 'y', 'ฎ': 'd',
+  'ฏ': 't', 'ฐ': 'th', 'ฑ': 'th', 'ฒ': 'th', 'ณ': 'n', 'ด': 'd', 'ต': 't',
+  'ถ': 'th', 'ท': 'th', 'ธ': 'th', 'น': 'n', 'บ': 'b', 'ป': 'p', 'ผ': 'ph',
+  'ฝ': 'f', 'พ': 'ph', 'ฟ': 'f', 'ภ': 'ph', 'ม': 'm', 'ย': 'y', 'ร': 'r',
+  'ล': 'l', 'ว': 'w', 'ศ': 's', 'ษ': 's', 'ส': 's', 'ห': 'h', 'ฬ': 'l',
+  'อ': 'o', 'ฮ': 'h',
+  'ะ': 'a', 'า': 'a', 'ิ': 'i', 'ี': 'i', 'ึ': 'ue', 'ื': 'ue', 'ุ': 'u', 'ู': 'u',
+  'เ': 'e', 'แ': 'ae', 'โ': 'o', 'ไ': 'ai', 'ใ': 'ai', 'ำ': 'am', 'ั': 'a', '็': '',
+  '่': '', '้': '', '๊': '', '๋': '', '์': '', 'ๆ': '', 'ฯ': '',
+};
+
+const THAI_HONORIFIC_REGEX =
+  /^(?:ว่าที่\s*ร\.ต\.|ว่าที่ร้อยตรี|ด\.ต\.|ร\.ต\.ต\.|ร\.ต\.ท\.|ร\.ต\.อ\.|พ\.ต\.ต\.|นายแพทย์|แพทย์หญิง|นางสาว|น\.ส\.|นาง|นาย|ด\.ช\.|ด\.ญ\.)\s*/u;
+
+function stripThaiHonorific(name: string): string {
+  return String(name || '')
+    .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, ' ')
+    .trim()
+    .replace(THAI_HONORIFIC_REGEX, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractFirstName(fullName: string, takenUsernames?: Set<string>): string {
+  const withoutParens = stripThaiHonorific(fullName).replace(/\([^)]*\)/g, '').trim();
+  const baseFirst = (withoutParens.split(/\s+/)[0] || stripThaiHonorific(fullName) || 'user').trim();
+  if (!takenUsernames) return baseFirst;
+  let candidate = baseFirst;
+  let counter = 2;
+  while (takenUsernames.has(candidate.toLowerCase())) {
+    candidate = `${baseFirst}${counter}`;
+    counter++;
+  }
+  takenUsernames.add(candidate.toLowerCase());
+  return candidate;
+}
+
+function generateAsciiUsername(
+  fullName: string,
+  position: string | undefined,
+  employeeCode: string | undefined,
+  takenUsernames: Set<string>
+): string {
+  const cleanName = stripThaiHonorific(fullName);
+  const baseParts = cleanName
+    .split(/\s+/)
+    .map((part) =>
+      Array.from(part.replace(/\([^)]*\)/g, ''))
+        .map((ch) => (/[a-zA-Z0-9]/.test(ch) ? ch.toLowerCase() : THAI_TRANSLIT_MAP[ch] ?? ''))
+        .join('')
+    )
+    .filter(Boolean);
+
+  const callsignDigits = (String(position || '').match(/\d+/) || String(employeeCode || '').match(/\d+/) || [])[0] || '';
+  const rawSlug = (baseParts[0] || 'user').replace(/[^a-z0-9]/g, '').slice(0, 12) || 'user';
+  const suffix = callsignDigits ? `.${callsignDigits}` : '';
+  let candidate = `${rawSlug}${suffix}`.replace(/^\.+|\.+$/g, '') || 'user';
+
+  let counter = 1;
+  while (takenUsernames.has(candidate.toLowerCase())) {
+    candidate = `${rawSlug}${suffix}_${counter}`;
+    counter++;
+  }
+  takenUsernames.add(candidate.toLowerCase());
+  return candidate.toLowerCase();
+}
+
 function stripSensitiveUser(user: User): User {
-  const { password: _pw, passwordHash: _pwh, ...safeUser } = user;
-  return safeUser;
+  const {
+    password: _pw,
+    passwordHash: _pwh,
+    refresh_token: _rt,
+    ...rest
+  } = user;
+  const role = normalizeRole(rest.role, rest.position);
+  const isActive = rest.is_active !== undefined ? Boolean(rest.is_active) : rest.status !== 'inactive';
+  return {
+    ...rest,
+    role,
+    permissions: ROLE_PERMISSIONS[role],
+    status: isActive ? 'active' : 'inactive',
+    is_active: isActive,
+    account_locked: Boolean(rest.account_locked),
+    login_attempt: Number.isFinite(Number(rest.login_attempt)) ? Number(rest.login_attempt) : 0,
+    password_changed: rest.password_changed !== undefined ? Boolean(rest.password_changed) : true,
+    last_login: rest.last_login || rest.lastLoginAt || '',
+    last_logout: rest.last_logout || '',
+    created_at: rest.created_at || rest.createdAt || '',
+    updated_at: rest.updated_at || rest.updatedAt || '',
+  };
 }
 
 interface JwtPayloadClaims {
@@ -196,10 +302,11 @@ interface JwtPayloadClaims {
 const revokedRefreshJtis = new Set<string>();
 
 function signAccessToken(user: User): string {
+  const normalizedRole = normalizeRole(user.role, user.position);
   const payload: JwtPayloadClaims = {
     sub: user.id,
     username: user.username,
-    role: user.role,
+    role: normalizedRole,
     type: 'access',
   };
   return jwt.sign(payload, JWT_ACCESS_SECRET, {
@@ -208,10 +315,11 @@ function signAccessToken(user: User): string {
 }
 
 function signRefreshToken(user: User): string {
+  const normalizedRole = normalizeRole(user.role, user.position);
   const payload: JwtPayloadClaims = {
     sub: user.id,
     username: user.username,
-    role: user.role,
+    role: normalizedRole,
     type: 'refresh',
     jti: crypto.randomUUID(),
   };
@@ -220,13 +328,21 @@ function signRefreshToken(user: User): string {
   });
 }
 
-// Login sliding-window rate limiter (per user+IP and high threshold per shared IP)
+// Login sliding-window rate limiter (high enough so per-account lockout triggers cleanly at >5 failures)
 const LOGIN_RATE_WINDOW_MS = 5 * 60 * 1000;
-const LOGIN_USER_MAX_FAILURES = 10;
-const LOGIN_IP_MAX_FAILURES = 50;
+const LOGIN_USER_MAX_FAILURES = 25;
+const LOGIN_IP_MAX_FAILURES = 150;
 const loginFailureBuckets = new Map<string, number[]>();
 
 function getClientIp(req: Request): string {
+  const cfIp = req.headers['cf-connecting-ip'];
+  if (typeof cfIp === 'string' && cfIp.trim()) {
+    return cfIp.trim();
+  }
+  const realIp = req.headers['x-real-ip'];
+  if (typeof realIp === 'string' && realIp.trim()) {
+    return realIp.trim();
+  }
   const xff = req.headers['x-forwarded-for'];
   if (typeof xff === 'string' && xff.trim()) {
     return xff.split(',')[0].trim();
@@ -238,8 +354,10 @@ function checkLoginRateLimit(ip: string, identifier: string): { allowed: boolean
   const now = Date.now();
   const checks: Array<{ key: string; limit: number }> = [
     { key: `user:${ip}:${identifier.toLowerCase()}`, limit: LOGIN_USER_MAX_FAILURES },
-    { key: `ip:${ip}`, limit: LOGIN_IP_MAX_FAILURES },
   ];
+  if (ip && ip !== 'unknown') {
+    checks.push({ key: `ip:${ip}`, limit: LOGIN_IP_MAX_FAILURES });
+  }
   for (const { key, limit } of checks) {
     const timestamps = (loginFailureBuckets.get(key) || []).filter((ts) => now - ts < LOGIN_RATE_WINDOW_MS);
     loginFailureBuckets.set(key, timestamps);
@@ -481,19 +599,29 @@ function mergeDatabaseWithCloud(targetDb: DatabaseData, cloudData: Partial<Datab
   let anyChanged = false;
 
   if (cloudData.users && cloudData.users.length > 0) {
-    const res = mergeEntitiesById<User>(targetDb.users, cloudData.users, tombstones.users, (local, cloud) => ({
-      ...local,
-      ...cloud,
-      passwordHash:
-        cloud.passwordHash && isBcryptHash(cloud.passwordHash)
-          ? cloud.passwordHash
-          : local.passwordHash ||
-            (cloud.password && String(cloud.password).trim() !== ''
-              ? hashPasswordSync(normalizePasswordText(cloud.password))
-              : undefined),
-    }));
+    const res = mergeEntitiesById<User>(targetDb.users, cloudData.users, tombstones.users, (local, cloud) => {
+      const mergedRole = inferRoleFromPosition(
+        cloud.position !== undefined ? cloud.position : local.position,
+        cloud.role || local.role
+      );
+      return {
+        ...local,
+        ...cloud,
+        role: mergedRole,
+        passwordHash:
+          cloud.passwordHash && isBcryptHash(cloud.passwordHash)
+            ? cloud.passwordHash
+            : local.passwordHash ||
+              (cloud.password && String(cloud.password).trim() !== ''
+                ? hashPasswordSync(normalizePasswordText(cloud.password))
+                : undefined),
+      };
+    });
     if (res.changed) {
-      targetDb.users = res.merged;
+      targetDb.users = res.merged.map((u) => ({
+        ...u,
+        role: inferRoleFromPosition(u.position, u.role),
+      }));
       anyChanged = true;
     }
   }
@@ -522,12 +650,16 @@ function mergeDatabaseWithCloud(targetDb: DatabaseData, cloudData: Partial<Datab
       (local, cloud) => ({
         ...local,
         ...cloud,
+        userRole: normalizeRole(cloud.userRole || local.userRole),
         photo: cloud.photo && cloud.photo.length > 0 ? cloud.photo : local.photo,
       })
     );
     if (res.changed) {
       res.merged.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-      targetDb.attendance = res.merged;
+      targetDb.attendance = res.merged.map((r) => ({
+        ...r,
+        userRole: normalizeRole(r.userRole),
+      }));
       anyChanged = true;
     }
   }
@@ -723,6 +855,7 @@ interface DatabaseData {
   settings: SystemSettings;
   lineLogs: LineNotificationLog[];
   deletedIds?: DeletedTombstones;
+  authSchemaVersion?: number;
   lastSavedAt?: string;
 }
 
@@ -910,21 +1043,35 @@ const defaultLocations: WorkLocation[] = [
 const defaultUsers: User[] = [
   {
     id: 'usr_admin',
-    username: 'admin',
-    passwordHash: hashPasswordSync('Admin@123456'),
-    fullName: 'ผู้ดูแลระบบหลัก (Admin)',
-    role: 'admin',
+    username: 'kritpipat',
+    passwordHash: hashPasswordSync('Krit@2026'),
+    passwordDisabled: false,
+    fullName: 'นายกริชพิพัฒน์ สลับทอง',
+    role: 'ROLE_SUPER_ADMIN',
     departmentId: 'dep_admin_mgmt',
     departmentName: 'บริหาร',
-    position: 'ผู้ดูแลระบบ',
+    position: 'ผู้ดูแลระบบสูงสุด (Super Admin)',
     phoneNumber: '',
     employeeCode: 'ADM-001',
     assignedLocationId: 'loc_bualuang_hq',
     assignedLocationName: 'มูลนิธิร่วมกุศล สมุทรปราการ (ศูนย์วิทยุบัวหลวง กู้ชีพกู้ภัย)',
     status: 'active',
+    is_active: true,
+    account_locked: false,
+    login_attempt: 0,
+    password_changed: true,
+    refresh_token: null,
+    last_login: '',
+    last_logout: '',
     createdAt: '2026-01-01T08:00:00.000Z',
+    created_at: '2026-01-01T08:00:00.000Z',
+    updatedAt: '2026-01-01T08:00:00.000Z',
+    updated_at: '2026-01-01T08:00:00.000Z',
   },
 ];
+
+let needsFirestoreAuthSync = false;
+let pendingV3ResaltSeedHash: string | null = null;
 
 const defaultSettings: SystemSettings = {
   companyName: 'Smart Rescue & Organization Attendance',
@@ -1434,19 +1581,37 @@ function loadDatabase(): DatabaseData {
       }
     }
 
+    const nowMigrationIso = new Date().toISOString();
     let passwordMigrated = false;
+    const prevSchemaVersion = loadedData.authSchemaVersion ?? 0;
+    const isPreV3Upgrade = prevSchemaVersion < 3;
+    const isAuthV4Upgrade = prevSchemaVersion < 4;
+    let lazy1234SeedHash = isPreV3Upgrade ? hashPasswordSync('1234') : '';
+    const get1234SeedHash = () => {
+      if (!lazy1234SeedHash) lazy1234SeedHash = hashPasswordSync('1234');
+      return lazy1234SeedHash;
+    };
+    const superAdminV4Hash = isAuthV4Upgrade ? hashPasswordSync('Krit@2026') : '';
+    const assignedUsernamesV4 = new Set<string>(['kritpipat']);
+    if (isPreV3Upgrade) {
+      pendingV3ResaltSeedHash = lazy1234SeedHash;
+    }
+
     loadedUsers = loadedUsers.map((u) => {
-      const next = { ...u };
-      if ((next.id === 'usr_admin' || next.username === 'admin') && !next.fullName) {
-        next.fullName = 'นายกริชพิพัฒน์  สลับทอง (Admin)';
-      }
-      if (!next.passwordHash || !isBcryptHash(next.passwordHash)) {
+      const next: User = { ...u };
+      const isSuperAdminAccount =
+        next.id === 'usr_admin' ||
+        next.username?.toLowerCase() === 'admin' ||
+        next.username?.toLowerCase() === 'kritpipat' ||
+        next.username === 'กริชพิพัฒน์';
+
+      if (!isAuthV4Upgrade && (!next.passwordHash || !isBcryptHash(next.passwordHash))) {
         const rawPlain =
           next.password !== undefined && next.password !== null && normalizePasswordText(next.password) !== ''
             ? normalizePasswordText(next.password)
-            : next.username === 'admin'
-            ? 'Admin@123456'
-            : '123456';
+            : isSuperAdminAccount
+              ? 'Krit@2026'
+              : '1234';
         next.passwordHash = isBcryptHash(rawPlain) ? rawPlain : hashPasswordSync(rawPlain);
         passwordMigrated = true;
       }
@@ -1454,24 +1619,114 @@ function loadDatabase(): DatabaseData {
         delete next.password;
         passwordMigrated = true;
       }
+
+      if (isAuthV4Upgrade) {
+        if (isSuperAdminAccount) {
+          next.fullName = 'นายกริชพิพัฒน์ สลับทอง';
+          next.username = 'kritpipat';
+          next.role = 'ROLE_SUPER_ADMIN';
+          next.departmentId = next.departmentId || 'dep_admin_mgmt';
+          next.departmentName = next.departmentName || 'บริหาร';
+          next.position = next.position || 'ผู้ดูแลระบบสูงสุด (Super Admin)';
+          next.passwordHash = superAdminV4Hash;
+          next.passwordDisabled = false;
+          next.status = 'active';
+          next.is_active = true;
+          next.account_locked = false;
+          next.login_attempt = 0;
+          next.password_changed = true;
+          next.refresh_token = null;
+          next.updatedAt = nowMigrationIso;
+          next.updated_at = nowMigrationIso;
+        } else {
+          if (next.id === 'usr_001_sataporn' || next.username?.toLowerCase() === 'sataporn') {
+            next.fullName = 'นางสาวศาตพร ภูมิโคกรักษ์';
+            next.role = 'ROLE_ADMIN';
+          } else if (next.id === 'usr_003_aleena' || next.username?.toLowerCase() === 'aleena') {
+            next.fullName = 'นางสาวอลีนา กล่ำแสง';
+            next.role = 'ROLE_ADMIN';
+          } else {
+            next.role = inferRoleFromPosition(next.position, next.role);
+          }
+
+          if (isPreV3Upgrade) {
+            next.username = extractFirstName(next.fullName, assignedUsernamesV4);
+            next.passwordHash = get1234SeedHash();
+            next.passwordDisabled = false;
+            next.status = 'active';
+            next.is_active = true;
+            next.account_locked = false;
+            next.login_attempt = 0;
+            next.password_changed = true;
+            next.refresh_token = null;
+            next.updatedAt = nowMigrationIso;
+            next.updated_at = nowMigrationIso;
+          } else {
+            const existingUname = normalizeIdentifierText(next.username);
+            if (!existingUname || assignedUsernamesV4.has(existingUname.toLowerCase())) {
+              next.username = extractFirstName(next.fullName, assignedUsernamesV4);
+            } else {
+              assignedUsernamesV4.add(existingUname.toLowerCase());
+              next.username = existingUname;
+            }
+            if (!next.passwordHash || !isBcrypt12Hash(next.passwordHash)) {
+              next.passwordHash = get1234SeedHash();
+            }
+          }
+        }
+      } else {
+        next.role = inferRoleFromPosition(next.position, next.role);
+      }
+
+      const activeFlag = next.is_active !== undefined ? Boolean(next.is_active) : next.status !== 'inactive';
+      next.is_active = activeFlag;
+      next.status = activeFlag ? 'active' : 'inactive';
+      next.account_locked = Boolean(next.account_locked);
+      next.login_attempt = Number.isFinite(Number(next.login_attempt)) ? Number(next.login_attempt) : 0;
+      next.password_changed = next.password_changed !== undefined ? Boolean(next.password_changed) : true;
+      next.last_login = next.last_login || next.lastLoginAt || '';
+      next.last_logout = next.last_logout || '';
+      next.created_at = next.created_at || next.createdAt || nowMigrationIso;
+      next.updated_at = next.updated_at || next.updatedAt || nowMigrationIso;
+      if (next.refresh_token === undefined) {
+        next.refresh_token = null;
+      }
+
       return next;
     });
 
-    // If database users list was somehow empty, create initial admin user once
+    // Auto-seed initial Super Admin if DB has no users or missing Super Admin (unless explicitly tombstoned)
     if (loadedUsers.length === 0) {
       loadedUsers = defaultUsers.map((u) => ({ ...u }));
+      passwordMigrated = true;
+    } else if (
+      !loadedUsers.some(
+        (u) =>
+          u.id === 'usr_admin' ||
+          u.username === 'กริชพิพัฒน์' ||
+          u.username?.toLowerCase() === 'kritpipat' ||
+          normalizeRole(u.role) === 'ROLE_SUPER_ADMIN'
+      ) &&
+      !tombstones.users?.usr_admin
+    ) {
+      loadedUsers.unshift({ ...defaultUsers[0] });
       passwordMigrated = true;
     }
 
     // Filter out ONLY exact demo dummy records (never real employees named สมชาย)
     const rawAttendance = loadedData.attendance || [];
-    const loadedAttendance: AttendanceRecord[] = rawAttendance.filter(
-      (r) =>
-        r.userId !== 'usr_somchai' &&
-        r.userName !== 'สมชาย ใจดี' &&
-        r.id !== 'att_1793678354265_gye2' &&
-        r.id !== 'att_1791596015445_jm7c'
-    );
+    const loadedAttendance: AttendanceRecord[] = rawAttendance
+      .filter(
+        (r) =>
+          r.userId !== 'usr_somchai' &&
+          r.userName !== 'สมชาย ใจดี' &&
+          r.id !== 'att_1793678354265_gye2' &&
+          r.id !== 'att_1791596015445_jm7c'
+      )
+      .map((r) => ({
+        ...r,
+        userRole: normalizeRole(r.userRole),
+      }));
     const filteredDemo = loadedAttendance.length !== rawAttendance.length;
 
     // Merge in any records from permanent archive that might be missing (respecting deletion tombstones)
@@ -1488,7 +1743,7 @@ function loadDatabase(): DatabaseData {
           !tombstones.attendance[arc.id] &&
           !existingIds.has(arc.id)
         ) {
-          loadedAttendance.push(arc);
+          loadedAttendance.push({ ...arc, userRole: normalizeRole(arc.userRole) });
           existingIds.add(arc.id);
           restoredCount++;
         }
@@ -1509,11 +1764,16 @@ function loadDatabase(): DatabaseData {
       settings: loadedSettings,
       lineLogs: loadedData.lineLogs || [],
       deletedIds: tombstones,
+      authSchemaVersion: 4,
       lastSavedAt: loadedData.lastSavedAt,
     };
 
-    if (!isPrimary || replayedCount > 0 || restoredCount > 0 || filteredDemo || schemaUpgraded || passwordMigrated) {
+    if (!isPrimary || isAuthV4Upgrade || replayedCount > 0 || restoredCount > 0 || filteredDemo || schemaUpgraded || passwordMigrated) {
       saveDatabase(cleanData);
+      if (isAuthV4Upgrade) {
+        needsFirestoreAuthSync = true;
+        console.log('🔐 Upgraded database to Smart-Time Pro RBAC v4 (Super Admin: kritpipat / Krit@2026; staff usernames = first name, password = 1234 with bcrypt-12).');
+      }
     }
     return cleanData;
   }
@@ -1526,19 +1786,49 @@ function loadDatabase(): DatabaseData {
     if (fs.existsSync(BASELINE_FILE)) {
       const bContent = JSON.parse(fs.readFileSync(BASELINE_FILE, 'utf-8'));
       if (bContent && Array.isArray(bContent.users) && bContent.users.length > 0) {
+        const nowIso = new Date().toISOString();
+        const superAdminSeedHash = hashPasswordSync('Krit@2026');
+        const fallbackSeedHash = hashPasswordSync('1234');
+        const takenNames = new Set<string>(['kritpipat']);
+        pendingV3ResaltSeedHash = fallbackSeedHash;
         fallbackUsers = bContent.users.map((u: User) => {
-          const next = { ...u };
-          if (!next.passwordHash || !isBcryptHash(next.passwordHash)) {
-            const rawPlain =
-              next.password !== undefined && next.password !== null && normalizePasswordText(next.password) !== ''
-                ? normalizePasswordText(next.password)
-                : next.username === 'admin'
-                ? 'Admin@123456'
-                : '123456';
-            next.passwordHash = isBcryptHash(rawPlain) ? rawPlain : hashPasswordSync(rawPlain);
+          const next: User = { ...u };
+          const isSuper =
+            next.id === 'usr_admin' ||
+            next.username?.toLowerCase() === 'admin' ||
+            next.username?.toLowerCase() === 'kritpipat' ||
+            next.username === 'กริชพิพัฒน์';
+          if (isSuper) {
+            next.fullName = 'นายกริชพิพัฒน์ สลับทอง';
+            next.role = 'ROLE_SUPER_ADMIN';
+            next.username = 'kritpipat';
+            next.passwordHash = superAdminSeedHash;
+          } else {
+            if (next.id === 'usr_001_sataporn' || next.username?.toLowerCase() === 'sataporn') {
+              next.fullName = 'นางสาวศาตพร ภูมิโคกรักษ์';
+              next.role = 'ROLE_ADMIN';
+            } else if (next.id === 'usr_003_aleena' || next.username?.toLowerCase() === 'aleena') {
+              next.fullName = 'นางสาวอลีนา กล่ำแสง';
+              next.role = 'ROLE_ADMIN';
+            } else {
+              next.role = inferRoleFromPosition(next.position, next.role);
+            }
+            next.username = extractFirstName(next.fullName, takenNames);
+            next.passwordHash = fallbackSeedHash;
           }
           delete next.password;
-          return next;
+          return {
+            ...next,
+            passwordDisabled: false,
+            status: 'active',
+            is_active: true,
+            account_locked: false,
+            login_attempt: 0,
+            password_changed: true,
+            refresh_token: null,
+            created_at: next.createdAt || nowIso,
+            updated_at: next.updatedAt || nowIso,
+          };
         });
       }
       if (bContent && Array.isArray(bContent.locations) && bContent.locations.length > 0) {
@@ -1555,9 +1845,11 @@ function loadDatabase(): DatabaseData {
     settings: defaultSettings,
     lineLogs: [],
     deletedIds: normalizeTombstones(),
+    authSchemaVersion: 4,
   };
 
   saveDatabase(initialData);
+  needsFirestoreAuthSync = true;
   return initialData;
 }
 
@@ -1669,42 +1961,78 @@ async function startServer() {
   // 0. Cloud Firestore Master Synchronizer (1-doc meta check to conserve read quota)
   if (firestoreDb) {
     try {
-      const hasLocalUsers = db.users && db.users.length > 1;
-      let shouldPullCloud = !hasLocalUsers;
-      let remoteMetaVer = 0;
-
-      if (hasLocalUsers) {
-        const metaSnap = await Promise.race([
-          getDoc(doc(firestoreDb, '_meta', 'sync')),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
+      if (needsFirestoreAuthSync && !isFirestoreQuotaActive()) {
+        console.log('☁️ Pushing Smart-Time Pro RBAC v4 user schemas to Cloud Firestore...');
+        const syncPromise = syncAllToFirestore(db)
+          .then(() => {
+            persistLastHandledCloudVersion(dbVersion);
+          })
+          .catch(() => {});
+        await Promise.race([
+          syncPromise,
+          new Promise<void>((resolve) => setTimeout(resolve, 12000)),
         ]);
-        if (metaSnap && metaSnap.exists()) {
-          remoteMetaVer = Number((metaSnap.data() as any)?.version || 0);
-          if (remoteMetaVer && remoteMetaVer !== lastHandledCloudVersion) {
-            shouldPullCloud = true;
-          }
-        }
-      }
+        needsFirestoreAuthSync = false;
 
-      if (shouldPullCloud && !isFirestoreQuotaActive()) {
-        const cloudData = await Promise.race([
-          loadFromFirestore(),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 10000)),
-        ]);
-        if (cloudData && cloudData.users && cloudData.users.length > 0) {
-          console.log(`☁️ Cloud Firestore connected: Merging ${cloudData.users.length} cloud users and ${cloudData.attendance?.length || 0} attendance records.`);
-          const merged = mergeDatabaseWithCloud(db, cloudData);
-          if (merged) {
-            saveDatabase(db);
-            rewriteAttendanceArchive(db.attendance);
-          }
-          if (remoteMetaVer) persistLastHandledCloudVersion(remoteMetaVer);
-        } else if (!hasLocalUsers && !isFirestoreQuotaActive()) {
-          console.log('☁️ Seeding Cloud Firestore with 57 personnel, work locations, and settings...');
-          await syncAllToFirestore(db);
+        if (pendingV3ResaltSeedHash) {
+          const seedRef = pendingV3ResaltSeedHash;
+          pendingV3ResaltSeedHash = null;
+          void (async () => {
+            try {
+              let updatedSalts = 0;
+              for (const u of db.users) {
+                if (u.passwordHash === seedRef) {
+                  u.passwordHash = await hashPassword('1234');
+                  updatedSalts++;
+                  await new Promise((r) => setTimeout(r, 15));
+                }
+              }
+              if (updatedSalts > 0) {
+                saveDatabase(db);
+                await syncAllToFirestore(db);
+                persistLastHandledCloudVersion(dbVersion);
+              }
+            } catch {}
+          })();
         }
       } else {
-        console.log(`✅ Local central database is up to date with Cloud Firestore (${db.users.length} users, ${db.attendance.length} records).`);
+        const hasLocalUsers = db.users && db.users.length > 1;
+        let shouldPullCloud = !hasLocalUsers;
+        let remoteMetaVer = 0;
+
+        if (hasLocalUsers) {
+          const metaSnap = await Promise.race([
+            getDoc(doc(firestoreDb, '_meta', 'sync')),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
+          ]);
+          if (metaSnap && metaSnap.exists()) {
+            remoteMetaVer = Number((metaSnap.data() as any)?.version || 0);
+            if (remoteMetaVer && remoteMetaVer !== lastHandledCloudVersion) {
+              shouldPullCloud = true;
+            }
+          }
+        }
+
+        if (shouldPullCloud && !isFirestoreQuotaActive()) {
+          const cloudData = await Promise.race([
+            loadFromFirestore(),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 10000)),
+          ]);
+          if (cloudData && cloudData.users && cloudData.users.length > 0) {
+            console.log(`☁️ Cloud Firestore connected: Merging ${cloudData.users.length} cloud users and ${cloudData.attendance?.length || 0} attendance records.`);
+            const merged = mergeDatabaseWithCloud(db, cloudData);
+            if (merged) {
+              saveDatabase(db);
+              rewriteAttendanceArchive(db.attendance);
+            }
+            if (remoteMetaVer) persistLastHandledCloudVersion(remoteMetaVer);
+          } else if (!hasLocalUsers && !isFirestoreQuotaActive()) {
+            console.log('☁️ Seeding Cloud Firestore with personnel, work locations, and settings...');
+            await syncAllToFirestore(db);
+          }
+        } else {
+          console.log(`✅ Local central database is up to date with Cloud Firestore (${db.users.length} users, ${db.attendance.length} records).`);
+        }
       }
     } catch (cloudErr) {
       if (isFirestoreQuotaError(cloudErr)) {
@@ -1739,13 +2067,29 @@ async function startServer() {
 
     if (process.env.NODE_ENV === 'production') {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-      const host = String(req.headers.host || '');
-      const isLocalHost =
-        host.startsWith('localhost') || host.startsWith('127.0.0.1') || host.startsWith('0.0.0.0');
-      const rawFwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+      const host = String(req.headers.host || '').toLowerCase();
+      const hostName = host.split(':')[0];
+      const isTrustedPlatformOrLocal =
+        !hostName ||
+        hostName === 'localhost' ||
+        hostName === '127.0.0.1' ||
+        hostName === '0.0.0.0' ||
+        hostName.endsWith('.run.app') ||
+        hostName.endsWith('.vercel.app') ||
+        hostName.endsWith('.web.app') ||
+        hostName.endsWith('.firebaseapp.com');
+      const rawFwdProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+      const fwdSsl = String(req.headers['x-forwarded-ssl'] || '').toLowerCase();
+      const cfVisitor = String(req.headers['cf-visitor'] || '').toLowerCase();
       const originOrReferer = String(req.headers.origin || req.headers.referer || '').toLowerCase();
-      const isHttpsOrigin = originOrReferer.startsWith('https://');
-      if (!isLocalHost && rawFwdProto === 'http' && !isHttpsOrigin && req.path !== '/api/health') {
+      const isHttpsTransport =
+        req.secure ||
+        rawFwdProto.includes('https') ||
+        fwdSsl === 'on' ||
+        cfVisitor.includes('https') ||
+        originOrReferer.startsWith('https://');
+      const isExplicitPlainHttp = rawFwdProto.split(',')[0].trim() === 'http';
+      if (!isTrustedPlatformOrLocal && isExplicitPlainHttp && !isHttpsTransport && req.path !== '/api/health') {
         if (req.path.startsWith('/api/')) {
           res.status(403).json({ error: 'จำเป็นต้องเชื่อมต่อผ่าน HTTPS เท่านั้น', code: 'HTTPS_REQUIRED' });
           return;
@@ -1790,7 +2134,7 @@ async function startServer() {
     try {
       const decoded = jwt.verify(token, JWT_ACCESS_SECRET) as JwtPayloadClaims;
       if (!decoded || decoded.type !== 'access' || !decoded.sub) {
-        res.status(401).json({ error: 'โทเคนไม่ถูกต้อง กรุณาเข้าสู่ระบบใหม่', code: 'INVALID_TOKEN' });
+        res.status(401).json({ error: 'กรุณาเข้าสู่ระบบก่อนใช้งาน', code: 'INVALID_TOKEN' });
         return;
       }
       const user = db.users.find((u) => u.id === decoded.sub);
@@ -1798,10 +2142,18 @@ async function startServer() {
         res.status(401).json({ error: 'ไม่พบผู้ใช้งาน', code: 'USER_NOT_FOUND' });
         return;
       }
-      if (user.status === 'inactive') {
+      if (user.is_active === false || user.status === 'inactive') {
         res.status(403).json({ error: 'บัญชีผู้ใช้นี้ถูกระงับการใช้งาน กรุณาติดต่อผู้ดูแลระบบ', code: 'ACCOUNT_DISABLED' });
         return;
       }
+      if (user.account_locked) {
+        res.status(403).json({
+          error: 'บัญชีถูกล็อกชั่วคราวเนื่องจากกรอกรหัสผ่านผิดเกิน 5 ครั้ง กรุณาติดต่อผู้ดูแลระบบ',
+          code: 'ACCOUNT_LOCKED',
+        });
+        return;
+      }
+      user.role = inferRoleFromPosition(user.position, user.role);
       req.authUser = user;
       next();
     } catch (err: any) {
@@ -1809,13 +2161,21 @@ async function startServer() {
         res.status(401).json({ error: 'เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่', code: 'TOKEN_EXPIRED' });
         return;
       }
-      res.status(401).json({ error: 'เซสชั่นไม่ถูกต้อง กรุณาเข้าสู่ระบบใหม่', code: 'INVALID_TOKEN' });
+      res.status(401).json({ error: 'กรุณาเข้าสู่ระบบก่อนใช้งาน', code: 'INVALID_TOKEN' });
     }
   };
 
   const requireAdmin = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
-    if (!req.authUser || req.authUser.role !== 'admin') {
-      res.status(403).json({ error: 'เฉพาะผู้ดูแลระบบเท่านั้นที่สามารถดำเนินการนี้ได้', code: 'FORBIDDEN' });
+    if (!req.authUser || !isAdminRole(req.authUser.role)) {
+      res.status(403).json({ error: 'ท่านไม่มีสิทธิ์เข้าถึงข้อมูลนี้', code: 'FORBIDDEN' });
+      return;
+    }
+    next();
+  };
+
+  const requireSuperAdmin = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    if (!req.authUser || !isSuperAdminRole(req.authUser.role)) {
+      res.status(403).json({ error: 'ท่านไม่มีสิทธิ์เข้าถึงข้อมูลนี้', code: 'FORBIDDEN' });
       return;
     }
     next();
@@ -1940,37 +2300,21 @@ async function startServer() {
     }
   });
 
-  // 2. Authentication: JWT + bcrypt Login (/api/login and /api/auth/login)
+  // 2. Authentication: JWT + bcrypt 12-round Login (/api/login and /api/auth/login)
   const verifyUserPassword = async (u: User, cleanPassword: string): Promise<boolean> => {
     if (u.passwordDisabled) {
       return false;
     }
     if (u.passwordHash && isBcryptHash(u.passwordHash)) {
-      if (await bcrypt.compare(cleanPassword, u.passwordHash)) {
-        return true;
-      }
-      // Compatibility: if default admin still uses legacy 'admin123' seed hash, also accept 'Admin@123456'
-      if ((u.id === 'usr_admin' || u.username === 'admin') && cleanPassword === 'Admin@123456') {
-        return bcrypt.compare('admin123', u.passwordHash);
-      }
-      return false;
+      return bcrypt.compare(cleanPassword, u.passwordHash);
     }
     if (u.password !== undefined && u.password !== null) {
       const storedRaw = String(u.password);
       if (isBcryptHash(storedRaw)) {
-        if (await bcrypt.compare(cleanPassword, storedRaw)) {
-          return true;
-        }
-        if ((u.id === 'usr_admin' || u.username === 'admin') && cleanPassword === 'Admin@123456') {
-          return bcrypt.compare('admin123', storedRaw);
-        }
-        return false;
+        return bcrypt.compare(cleanPassword, storedRaw);
       }
       const normalizedStored = normalizePasswordText(storedRaw);
       if (normalizedStored === cleanPassword) return true;
-      if ((u.id === 'usr_admin' || u.username === 'admin') && normalizedStored === 'admin123' && cleanPassword === 'Admin@123456') {
-        return true;
-      }
     }
     return false;
   };
@@ -2012,62 +2356,123 @@ async function startServer() {
 
       const lowerIdentifier = rawIdentifier.toLowerCase();
       const compactIdentifier = rawIdentifier.replace(/\s+/g, '').toLowerCase();
+      const compactNoParensIdentifier = rawIdentifier.replace(/\([^)]*\)/g, '').replace(/\s+/g, '').toLowerCase();
       const digitsIdentifier = rawIdentifier.replace(/\D/g, '');
 
       const findMatchingUser = (userList: User[]) => {
         return userList.find((u) => {
+          const uId = normalizeIdentifierText(u.id).toLowerCase();
           const uName = normalizeIdentifierText(u.username).toLowerCase();
           const empCode = normalizeIdentifierText(u.employeeCode).toLowerCase();
-          const fullCompact = normalizeIdentifierText(u.fullName).replace(/\s+/g, '').toLowerCase();
+          const rawFull = normalizeIdentifierText(u.fullName);
+          const fullCompact = rawFull.replace(/\s+/g, '').toLowerCase();
+          const fullCompactNoParens = rawFull.replace(/\([^)]*\)/g, '').replace(/\s+/g, '').toLowerCase();
+          const strippedFull = stripThaiHonorific(rawFull);
+          const strippedCompact = strippedFull.replace(/\s+/g, '').toLowerCase();
+          const strippedNoParens = strippedFull.replace(/\([^)]*\)/g, '').replace(/\s+/g, '').toLowerCase();
+          const firstNameLower = extractFirstName(rawFull).toLowerCase();
           const phoneDigits = String(u.phoneNumber || '').replace(/\D/g, '');
+          const legacyAliasMatch =
+            (uId === 'usr_admin' && (lowerIdentifier === 'kritpipat' || lowerIdentifier === 'admin')) ||
+            (uId === 'usr_001_sataporn' && lowerIdentifier === 'sataporn') ||
+            (uId === 'usr_003_aleena' && lowerIdentifier === 'aleena');
+
           return (
+            legacyAliasMatch ||
+            (uId !== '' && uId === lowerIdentifier) ||
             uName === lowerIdentifier ||
+            (firstNameLower !== '' && firstNameLower === compactNoParensIdentifier) ||
             (empCode !== '' && empCode === lowerIdentifier) ||
-            (compactIdentifier !== '' && fullCompact === compactIdentifier) ||
+            (compactIdentifier !== '' && (fullCompact === compactIdentifier || strippedCompact === compactIdentifier)) ||
+            (compactNoParensIdentifier !== '' &&
+              (fullCompactNoParens === compactNoParensIdentifier || strippedNoParens === compactNoParensIdentifier)) ||
             (digitsIdentifier.length >= 6 && phoneDigits !== '' && phoneDigits === digitsIdentifier)
           );
         });
       };
 
-      // Bootstrap initial admin if DB is completely empty
+      // Auto-bootstrap initial Super Admin if DB is empty or missing Super Admin (unless explicitly tombstoned)
       if (db.users.length === 0) {
         db.users.push({ ...defaultUsers[0] });
+        saveDatabase(db);
+      } else if (
+        (lowerIdentifier === 'กริชพิพัฒน์' || lowerIdentifier === 'kritpipat' || lowerIdentifier === 'usr_admin') &&
+        !db.users.some(
+          (u) =>
+            u.username === 'กริชพิพัฒน์' ||
+            u.username?.toLowerCase() === 'kritpipat' ||
+            u.id === 'usr_admin'
+        ) &&
+        !db.deletedIds?.users?.usr_admin
+      ) {
+        db.users.unshift({ ...defaultUsers[0] });
         saveDatabase(db);
       }
 
       let user = findMatchingUser(db.users);
 
-      // If user not found locally, check Cloud Firestore on-demand (if quota is not active)
+      // If user not found locally, check Cloud Firestore on-demand (single-doc first to save read quota)
       if (!user && firestoreDb && !isFirestoreQuotaActive()) {
         try {
-          const cloudSnap = await Promise.race([
-            getDocs(collection(firestoreDb, 'users')),
-            new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
-          ]);
-          if (cloudSnap && !cloudSnap.empty) {
-            const cloudUsers: User[] = [];
-            cloudSnap.forEach((d) => cloudUsers.push(d.data() as User));
-            const cloudMatch = findMatchingUser(cloudUsers);
-            if (cloudMatch) {
-              const normalizedCloud: User = {
-                ...cloudMatch,
-                passwordHash:
-                  cloudMatch.passwordHash && isBcryptHash(cloudMatch.passwordHash)
-                    ? cloudMatch.passwordHash
-                    : cloudMatch.password
-                    ? hashPasswordSync(normalizePasswordText(cloudMatch.password))
-                    : undefined,
-              };
-              delete normalizedCloud.password;
-              const localIdx = db.users.findIndex((u) => u.id === normalizedCloud.id);
-              if (localIdx !== -1) {
-                db.users[localIdx] = normalizedCloud;
-              } else {
-                db.users.push(normalizedCloud);
+          const candidateDocIds: string[] = [];
+          if (lowerIdentifier.startsWith('usr_')) candidateDocIds.push(rawIdentifier);
+          if (lowerIdentifier === 'กริชพิพัฒน์' || lowerIdentifier === 'kritpipat' || lowerIdentifier === 'adm-001' || lowerIdentifier === '03') {
+            candidateDocIds.push('usr_admin');
+          }
+          if (lowerIdentifier === 'ศาตพร' || lowerIdentifier === 'sataporn' || lowerIdentifier === '01') {
+            candidateDocIds.push('usr_001_sataporn');
+          }
+          if (lowerIdentifier === 'อลีนา' || lowerIdentifier === 'aleena' || lowerIdentifier === '05') {
+            candidateDocIds.push('usr_003_aleena');
+          }
+
+          let cloudMatch: User | undefined;
+          for (const cid of candidateDocIds) {
+            const docSnap = await Promise.race([
+              getDoc(doc(firestoreDb, 'users', cid)),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
+            ]);
+            if (docSnap && docSnap.exists()) {
+              const candidate = docSnap.data() as User;
+              if (findMatchingUser([candidate])) {
+                cloudMatch = candidate;
+                break;
               }
-              saveDatabase(db);
-              user = normalizedCloud;
             }
+          }
+
+          if (!cloudMatch) {
+            const cloudSnap = await Promise.race([
+              getDocs(collection(firestoreDb, 'users')),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
+            ]);
+            if (cloudSnap && !cloudSnap.empty) {
+              const cloudUsers: User[] = [];
+              cloudSnap.forEach((d) => cloudUsers.push(d.data() as User));
+              cloudMatch = findMatchingUser(cloudUsers);
+            }
+          }
+
+          if (cloudMatch) {
+            const normalizedCloud: User = {
+              ...cloudMatch,
+              role: inferRoleFromPosition(cloudMatch.position, cloudMatch.role),
+              passwordHash:
+                cloudMatch.passwordHash && isBcryptHash(cloudMatch.passwordHash)
+                  ? cloudMatch.passwordHash
+                  : cloudMatch.password
+                  ? hashPasswordSync(normalizePasswordText(cloudMatch.password))
+                  : undefined,
+            };
+            delete normalizedCloud.password;
+            const localIdx = db.users.findIndex((u) => u.id === normalizedCloud.id);
+            if (localIdx !== -1) {
+              db.users[localIdx] = normalizedCloud;
+            } else {
+              db.users.push(normalizedCloud);
+            }
+            saveDatabase(db);
+            user = normalizedCloud;
           }
         } catch (cloudLookupErr) {
           if (isFirestoreQuotaError(cloudLookupErr)) {
@@ -2095,6 +2500,25 @@ async function startServer() {
         return;
       }
 
+      if (user.account_locked) {
+        appendAuditLog({
+          action: 'LOGIN_FAILED',
+          userId: user.id,
+          username: user.username,
+          actorName: user.fullName,
+          role: user.role,
+          ipAddress: clientIp,
+          userAgent,
+          status: 'failure',
+          reason: 'ACCOUNT_LOCKED',
+        });
+        res.status(403).json({
+          error: 'บัญชีถูกล็อกชั่วคราวเนื่องจากกรอกรหัสผ่านผิดเกิน 5 ครั้ง กรุณาติดต่อผู้ดูแลระบบเพื่อปลดล็อก',
+          code: 'ACCOUNT_LOCKED',
+        });
+        return;
+      }
+
       if (user.passwordDisabled) {
         appendAuditLog({
           action: 'LOGIN_FAILED',
@@ -2116,6 +2540,37 @@ async function startServer() {
 
       const passwordMatched = await verifyUserPassword(user, cleanPassword);
       if (!passwordMatched) {
+        const nextAttempts = (Number(user.login_attempt) || 0) + 1;
+        user.login_attempt = nextAttempts;
+        const nowFailIso = new Date().toISOString();
+        user.updatedAt = nowFailIso;
+        user.updated_at = nowFailIso;
+
+        if (nextAttempts > MAX_LOGIN_ATTEMPTS) {
+          user.account_locked = true;
+          saveDatabase(db);
+          void firestoreSet('users', user.id, user);
+          appendAuditLog({
+            action: 'ACCOUNT_LOCKED',
+            userId: user.id,
+            username: user.username,
+            actorName: user.fullName,
+            role: user.role,
+            ipAddress: clientIp,
+            userAgent,
+            status: 'failure',
+            reason: 'ACCOUNT_LOCKED',
+            details: `ล็อกบัญชีอัตโนมัติหลังกรอกรหัสผ่านผิด ${nextAttempts} ครั้ง`,
+          });
+          res.status(403).json({
+            error: 'บัญชีถูกล็อกชั่วคราวเนื่องจากกรอกรหัสผ่านผิดเกิน 5 ครั้ง กรุณาติดต่อผู้ดูแลระบบเพื่อปลดล็อก',
+            code: 'ACCOUNT_LOCKED',
+          });
+          return;
+        }
+
+        saveDatabase(db);
+        void firestoreSet('users', user.id, user);
         recordFailedLoginAttempt(clientIp, rawIdentifier);
         appendAuditLog({
           action: 'LOGIN_FAILED',
@@ -2127,6 +2582,7 @@ async function startServer() {
           userAgent,
           status: 'failure',
           reason: 'PASSWORD_INVALID',
+          details: `รหัสผ่านไม่ถูกต้อง (ครั้งที่ ${nextAttempts}/${MAX_LOGIN_ATTEMPTS + 1})`,
         });
         res.status(401).json({
           error: 'รหัสผ่านไม่ถูกต้อง',
@@ -2135,7 +2591,7 @@ async function startServer() {
         return;
       }
 
-      if (user.status === 'inactive') {
+      if (user.is_active === false || user.status === 'inactive') {
         appendAuditLog({
           action: 'LOGIN_FAILED',
           userId: user.id,
@@ -2155,21 +2611,31 @@ async function startServer() {
       }
 
       const nowIso = new Date().toISOString();
-      // Ensure legacy record is cleanly stored with bcrypt passwordHash only
-      if (!user.passwordHash || !isBcryptHash(user.passwordHash) || user.password) {
+      // Transparently upgrade any legacy/10-round password hashes to bcrypt 12 rounds
+      if (!user.passwordHash || !isBcrypt12Hash(user.passwordHash) || user.password) {
         user.passwordHash = await hashPassword(cleanPassword);
         delete user.password;
       }
+      user.role = inferRoleFromPosition(user.position, user.role);
+      user.login_attempt = 0;
+      user.account_locked = false;
+      user.is_active = true;
+      user.status = 'active';
+      user.last_login = nowIso;
       user.lastLoginAt = nowIso;
       user.lastLoginIp = clientIp;
       user.lastLoginDevice = parseDeviceSummary(userAgent);
+      user.updatedAt = nowIso;
+      user.updated_at = nowIso;
+
+      const token = signAccessToken(user);
+      const refreshToken = signRefreshToken(user);
+      user.refresh_token = hashTokenSha256(refreshToken);
+
       saveDatabase(db);
       void firestoreSet('users', user.id, user);
 
       clearLoginRateLimit(clientIp, rawIdentifier);
-
-      const token = signAccessToken(user);
-      const refreshToken = signRefreshToken(user);
 
       appendAuditLog({
         action: 'LOGIN_SUCCESS',
@@ -2181,7 +2647,7 @@ async function startServer() {
         userAgent,
         device: user.lastLoginDevice,
         status: 'success',
-        details: `เข้าสู่ระบบสำเร็จจาก ${user.lastLoginDevice}`,
+        details: `เข้าสู่ระบบสำเร็จ (${getRoleLabelThai(user.role)}) จาก ${user.lastLoginDevice}`,
       });
 
       res.json({
@@ -2190,11 +2656,12 @@ async function startServer() {
         refreshToken,
         expiresIn: ACCESS_TOKEN_SECONDS,
         sessionTimeoutMs: SESSION_TIMEOUT_MS,
+        requirePasswordChange: user.password_changed === false,
       });
     } catch (err: any) {
       console.error('Login error:', err);
       res.status(500).json({
-        error: 'เกิดข้อผิดพลาดภายในเซิร์ฟเวอร์ กรุณาลองใหม่อีกครั้ง',
+        error: 'เกิดข้อผิดพลาดของระบบ กรุณาติดต่อผู้ดูแลระบบ',
         code: 'SERVER_ERROR',
       });
     }
@@ -2230,7 +2697,13 @@ async function startServer() {
       }
 
       const user = db.users.find((u) => u.id === decoded.sub);
-      if (!user || user.status === 'inactive') {
+      if (!user || user.is_active === false || user.status === 'inactive' || user.account_locked) {
+        res.status(401).json({ error: 'เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่', code: 'TOKEN_EXPIRED' });
+        return;
+      }
+
+      // If a stored refresh_token hash exists, verify it matches before rotating
+      if (user.refresh_token && user.refresh_token !== hashTokenSha256(refreshToken)) {
         res.status(401).json({ error: 'เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่', code: 'TOKEN_EXPIRED' });
         return;
       }
@@ -2245,6 +2718,11 @@ async function startServer() {
 
       const nextToken = signAccessToken(user);
       const nextRefreshToken = signRefreshToken(user);
+      const nowIso = new Date().toISOString();
+      user.refresh_token = hashTokenSha256(nextRefreshToken);
+      user.updatedAt = nowIso;
+      user.updated_at = nowIso;
+      saveDatabase(db);
 
       appendAuditLog({
         action: 'TOKEN_REFRESH',
@@ -2262,6 +2740,7 @@ async function startServer() {
         refreshToken: nextRefreshToken,
         expiresIn: ACCESS_TOKEN_SECONDS,
         sessionTimeoutMs: SESSION_TIMEOUT_MS,
+        requirePasswordChange: user.password_changed === false,
       });
     } catch {
       appendAuditLog({
@@ -2307,6 +2786,19 @@ async function startServer() {
       } catch {}
     }
 
+    if (userId) {
+      const targetUser = db.users.find((u) => u.id === userId);
+      if (targetUser) {
+        const nowIso = new Date().toISOString();
+        targetUser.refresh_token = null;
+        targetUser.last_logout = nowIso;
+        targetUser.updatedAt = nowIso;
+        targetUser.updated_at = nowIso;
+        saveDatabase(db);
+        void firestoreSet('users', targetUser.id, targetUser);
+      }
+    }
+
     appendAuditLog({
       action: 'LOGOUT',
       userId,
@@ -2322,12 +2814,62 @@ async function startServer() {
   app.post('/api/logout', handleLogoutRequest);
   app.post('/api/auth/logout', handleLogoutRequest);
 
+  // 2.2b Forced Initial Password Change (for imported accounts with password_changed === false)
+  app.post('/api/auth/change-initial-password', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const cleanNewPw = normalizePasswordText(req.body?.newPassword);
+    if (!cleanNewPw || cleanNewPw.length < 4) {
+      res.status(400).json({ error: 'รหัสผ่านใหม่ต้องมีอย่างน้อย 4 ตัวอักษร' });
+      return;
+    }
+    const userIndex = db.users.findIndex((u) => u.id === req.authUser?.id);
+    if (userIndex === -1) {
+      res.status(404).json({ error: 'ไม่พบข้อมูลที่ต้องการ' });
+      return;
+    }
+    const target = db.users[userIndex];
+    const nowIso = new Date().toISOString();
+    target.passwordHash = await hashPassword(cleanNewPw);
+    delete target.password;
+    target.passwordDisabled = false;
+    target.password_changed = true;
+    target.updatedAt = nowIso;
+    target.updated_at = nowIso;
+
+    saveDatabase(db);
+    await appendToAdminJournal({
+      entity: 'user',
+      op: 'update',
+      id: target.id,
+      data: target,
+      timestamp: nowIso,
+    });
+    appendAuditLog({
+      action: 'PASSWORD_CHANGE',
+      userId: target.id,
+      username: target.username,
+      actorName: target.fullName,
+      role: target.role,
+      targetId: target.id,
+      targetName: target.fullName,
+      ipAddress: getClientIp(req),
+      userAgent: String(req.headers['user-agent'] || ''),
+      status: 'success',
+      details: 'เปลี่ยนรหัสผ่านเริ่มต้นหลังเข้าสู่ระบบครั้งแรกสำเร็จ',
+    });
+
+    res.json({
+      message: 'ตั้งรหัสผ่านใหม่เรียบร้อยแล้ว',
+      user: stripSensitiveUser(target),
+    });
+  });
+
   // 2.3 Verify Active JWT Session (/api/auth/me & /api/auth/verify)
   app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     res.json({
       valid: true,
       user: stripSensitiveUser(req.authUser!),
       sessionTimeoutMs: SESSION_TIMEOUT_MS,
+      requirePasswordChange: req.authUser!.password_changed === false,
     });
   });
 
@@ -2336,6 +2878,7 @@ async function startServer() {
       valid: true,
       user: stripSensitiveUser(req.authUser!),
       sessionTimeoutMs: SESSION_TIMEOUT_MS,
+      requirePasswordChange: req.authUser!.password_changed === false,
     });
   });
 
@@ -2740,8 +3283,8 @@ async function startServer() {
 
   // 4. Users Management: List, Create, Update, Delete, Remove Password, Self Profile & Docs
   app.get('/api/users', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    // Enforce strict Role Permission isolation: only Admin views all users
-    if (req.authUser?.role !== 'admin') {
+    // Enforce strict Role Permission isolation: only Admin / Super Admin views all users
+    if (!isAdminRole(req.authUser?.role)) {
       res.json([stripSensitiveUser(req.authUser!)]);
       return;
     }
@@ -2759,7 +3302,7 @@ async function startServer() {
     const userId = req.authUser!.id;
     const userIndex = db.users.findIndex((u) => u.id === userId);
     if (userIndex === -1) {
-      res.status(404).json({ error: 'ไม่พบข้อมูลผู้ใช้งาน' });
+      res.status(404).json({ error: 'ไม่พบข้อมูลที่ต้องการ' });
       return;
     }
 
@@ -2769,8 +3312,8 @@ async function startServer() {
 
     if (newPassword !== undefined && String(newPassword).trim() !== '') {
       const cleanNew = normalizePasswordText(newPassword);
-      if (cleanNew.length < 6) {
-        res.status(400).json({ error: 'รหัสผ่านใหม่ต้องมีอย่างน้อย 6 ตัวอักษร' });
+      if (cleanNew.length < 4) {
+        res.status(400).json({ error: 'รหัสผ่านใหม่ต้องมีอย่างน้อย 4 ตัวอักษร' });
         return;
       }
       const cleanCurrent = normalizePasswordText(currentPassword);
@@ -2780,6 +3323,7 @@ async function startServer() {
       }
       target.passwordHash = await hashPassword(cleanNew);
       target.passwordDisabled = false;
+      target.password_changed = true;
       delete target.password;
     }
 
@@ -2793,6 +3337,7 @@ async function startServer() {
       target.position = String(position).trim();
     }
     target.updatedAt = nowIso;
+    target.updated_at = nowIso;
 
     // Cascade name changes to attendance records
     const touchedAttendance: AttendanceRecord[] = [];
@@ -3006,7 +3551,7 @@ async function startServer() {
     res.json({ message: 'ลบเอกสารเรียบร้อยแล้ว', user: stripSensitiveUser(user) });
   });
 
-  // Reset password endpoint (bcrypt hashed)
+  // Reset password endpoint (bcrypt 12 rounds, RBAC scoped)
   app.post('/api/users/:id/reset-password', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const { id } = req.params;
     const { newPassword } = req.body || {};
@@ -3017,20 +3562,31 @@ async function startServer() {
     }
     const userIndex = db.users.findIndex((u) => u.id === id);
     if (userIndex === -1) {
-      res.status(404).json({ error: 'ไม่พบผู้ใช้งาน' });
+      res.status(404).json({ error: 'ไม่พบข้อมูลที่ต้องการ' });
       return;
     }
+    const target = db.users[userIndex];
+    if (!canManageTargetRole(req.authUser?.role, target.role)) {
+      res.status(403).json({ error: 'ท่านไม่มีสิทธิ์เข้าถึงข้อมูลนี้', code: 'FORBIDDEN' });
+      return;
+    }
+
     const nowIso = new Date().toISOString();
-    db.users[userIndex].passwordHash = await hashPassword(cleanNewPw);
-    db.users[userIndex].passwordDisabled = false;
-    delete db.users[userIndex].password;
-    db.users[userIndex].updatedAt = nowIso;
+    target.passwordHash = await hashPassword(cleanNewPw);
+    target.passwordDisabled = false;
+    target.password_changed = true;
+    target.account_locked = false;
+    target.login_attempt = 0;
+    delete target.password;
+    target.updatedAt = nowIso;
+    target.updated_at = nowIso;
+
     saveDatabase(db);
     await appendToAdminJournal({
       entity: 'user',
       op: 'update',
       id,
-      data: db.users[userIndex],
+      data: target,
       timestamp: nowIso,
     });
     appendAuditLog({
@@ -3039,8 +3595,8 @@ async function startServer() {
       username: req.authUser?.username,
       actorName: req.authUser?.fullName,
       role: req.authUser?.role,
-      targetId: db.users[userIndex].id,
-      targetName: `${db.users[userIndex].fullName} (${db.users[userIndex].username})`,
+      targetId: target.id,
+      targetName: `${target.fullName} (${target.username})`,
       ipAddress: getClientIp(req),
       userAgent: String(req.headers['user-agent'] || ''),
       status: 'success',
@@ -3048,29 +3604,82 @@ async function startServer() {
     });
     res.json({
       message: 'เปลี่ยนรหัสผ่านสำเร็จ',
-      username: db.users[userIndex].username,
-      user: stripSensitiveUser(db.users[userIndex]),
+      username: target.username,
+      user: stripSensitiveUser(target),
     });
   });
 
-  // Remove/clear password endpoint (ลบรหัสผ่าน — ป้องกันการเข้าสู่ระบบจนกว่า Admin จะตั้งรหัสผ่านใหม่)
+  // Unlock locked account endpoint (Admin / Super Admin scoped)
+  app.post('/api/users/:id/unlock', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const { id } = req.params;
+    const userIndex = db.users.findIndex((u) => u.id === id);
+    if (userIndex === -1) {
+      res.status(404).json({ error: 'ไม่พบข้อมูลที่ต้องการ' });
+      return;
+    }
+    const target = db.users[userIndex];
+    if (!canManageTargetRole(req.authUser?.role, target.role)) {
+      res.status(403).json({ error: 'ท่านไม่มีสิทธิ์เข้าถึงข้อมูลนี้', code: 'FORBIDDEN' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    target.account_locked = false;
+    target.login_attempt = 0;
+    target.updatedAt = nowIso;
+    target.updated_at = nowIso;
+
+    saveDatabase(db);
+    clearLoginRateLimit(getClientIp(req), target.username);
+    await appendToAdminJournal({
+      entity: 'user',
+      op: 'update',
+      id,
+      data: target,
+      timestamp: nowIso,
+    });
+    appendAuditLog({
+      action: 'ACCOUNT_UNLOCKED',
+      userId: req.authUser?.id,
+      username: req.authUser?.username,
+      actorName: req.authUser?.fullName,
+      role: req.authUser?.role,
+      targetId: target.id,
+      targetName: `${target.fullName} (${target.username})`,
+      ipAddress: getClientIp(req),
+      userAgent: String(req.headers['user-agent'] || ''),
+      status: 'success',
+      details: `ปลดล็อกบัญชี ${target.fullName} โดย ${req.authUser?.fullName || req.authUser?.username}`,
+    });
+    res.json({
+      message: `ปลดล็อกบัญชีของ ${target.fullName} เรียบร้อยแล้ว`,
+      user: stripSensitiveUser(target),
+    });
+  });
+
+  // Remove/clear password endpoint (RBAC scoped)
   app.post('/api/users/:id/remove-password', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const { id } = req.params;
     const userIndex = db.users.findIndex((u) => u.id === id);
     if (userIndex === -1) {
-      res.status(404).json({ error: 'ไม่พบผู้ใช้งาน' });
+      res.status(404).json({ error: 'ไม่พบข้อมูลที่ต้องการ' });
       return;
     }
     const target = db.users[userIndex];
-    if (target.username === 'admin' || target.id === req.authUser?.id) {
-      res.status(400).json({ error: 'ไม่สามารถลบรหัสผ่านของบัญชีผู้ดูแลระบบหลักหรือบัญชีที่ใช้งานอยู่ได้' });
+    if (!canManageTargetRole(req.authUser?.role, target.role)) {
+      res.status(403).json({ error: 'ท่านไม่มีสิทธิ์เข้าถึงข้อมูลนี้', code: 'FORBIDDEN' });
+      return;
+    }
+    if (isSuperAdminRole(target.role) || target.id === req.authUser?.id) {
+      res.status(400).json({ error: 'ไม่สามารถลบรหัสผ่านของบัญชี Super Admin หรือบัญชีที่ใช้งานอยู่ได้' });
       return;
     }
     const nowIso = new Date().toISOString();
     delete target.passwordHash;
     delete target.password;
     target.passwordDisabled = true;
+    target.refresh_token = null;
     target.updatedAt = nowIso;
+    target.updated_at = nowIso;
     saveDatabase(db);
     await appendToAdminJournal({
       entity: 'user',
@@ -3125,6 +3734,13 @@ async function startServer() {
       res.status(400).json({ error: 'กรุณากรอกข้อมูลที่จำเป็นให้ครบถ้วน (Username, Password, ชื่อ-นามสกุล, สิทธิ์)' });
       return;
     }
+
+    const resolvedRole = inferRoleFromPosition(position, role);
+    if (!canManageTargetRole(req.authUser?.role, resolvedRole)) {
+      res.status(403).json({ error: 'ท่านไม่มีสิทธิ์เข้าถึงข้อมูลนี้', code: 'FORBIDDEN' });
+      return;
+    }
+
     const exists = db.users.some((u) => normalizeIdentifierText(u.username).toLowerCase() === cleanUsername);
     if (exists) {
       res.status(400).json({ error: 'Username นี้ถูกใช้งานแล้ว กรุณาเลือกชื่ออื่น' });
@@ -3142,13 +3758,14 @@ async function startServer() {
 
     const nowIso = new Date().toISOString();
     const passwordHash = await hashPassword(cleanPassword);
+    const isActive = status !== 'inactive';
     const newUser: User = {
       id: `usr_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       username: cleanUsername,
       passwordHash,
       passwordDisabled: false,
       fullName: String(fullName).trim(),
-      role: (['admin', 'employee', 'volunteer'].includes(role) ? role : 'employee') as any,
+      role: resolvedRole,
       departmentId: dept ? dept.id : 'dep_general',
       departmentName,
       position: position ? String(position).trim() : '',
@@ -3156,12 +3773,21 @@ async function startServer() {
       assignedLocationName: assignedLocationName || '',
       phoneNumber: phoneNumber ? String(phoneNumber).trim() : '',
       employeeCode: employeeCode ? String(employeeCode).trim() : `EMP-${Math.floor(100 + Math.random() * 900)}`,
-      status: status === 'inactive' ? 'inactive' : 'active',
+      status: isActive ? 'active' : 'inactive',
+      is_active: isActive,
+      account_locked: false,
+      login_attempt: 0,
+      password_changed: true,
+      refresh_token: null,
+      last_login: '',
+      last_logout: '',
       startDate: startDate ? String(startDate).trim() : getThaiDateTime(new Date()).dateStr,
       membershipExpiryDate: membershipExpiryDate ? String(membershipExpiryDate).trim() : '',
       documents: [],
       createdAt: nowIso,
+      created_at: nowIso,
       updatedAt: nowIso,
+      updated_at: nowIso,
     };
 
     if (db.deletedIds?.users?.[newUser.id]) {
@@ -3188,13 +3814,13 @@ async function startServer() {
       ipAddress: getClientIp(req),
       userAgent: String(req.headers['user-agent'] || ''),
       status: 'success',
-      details: `เพิ่มผู้ใช้งานใหม่ (${newUser.role} • ${newUser.departmentName})`,
+      details: `เพิ่มผู้ใช้งานใหม่ (${getRoleLabelThai(newUser.role)} • ${newUser.departmentName})`,
     });
 
     res.status(201).json({ message: 'เพิ่มผู้ใช้งานสำเร็จ', user: stripSensitiveUser(newUser) });
   });
 
-  // Batch import/sync users (e.g. from CSV or organizational rosters)
+  // Batch import/sync users with Auto Create User (username defaults to first name + default password 1234)
   app.post('/api/users/batch', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const { users: incomingUsers } = req.body;
     if (!Array.isArray(incomingUsers) || incomingUsers.length === 0) {
@@ -3207,23 +3833,50 @@ async function startServer() {
     let updatedCount = 0;
     const batchJournal: AdminJournalEntry[] = [];
     const touchedAttendance: AttendanceRecord[] = [];
+    const takenUsernames = new Set(db.users.map((u) => normalizeIdentifierText(u.username).toLowerCase()).filter(Boolean));
+    const createdCredentials: Array<{ id: string; username: string; fullName: string; role: Role; requirePasswordChange: boolean }> = [];
 
     for (const item of incomingUsers) {
-      if (!item?.fullName || !item?.username) continue;
-      const cleanUsername = normalizeIdentifierText(item.username).toLowerCase();
-      if (!cleanUsername) continue;
+      if (!item?.fullName || !String(item.fullName).trim()) continue;
+      const cleanFullName = String(item.fullName).trim();
+      const rawUname = item.username ? normalizeIdentifierText(item.username).toLowerCase() : '';
 
       let existingIdx = item.id ? db.users.findIndex((u) => u.id === item.id) : -1;
-      if (existingIdx === -1) {
-        existingIdx = db.users.findIndex((u) => normalizeIdentifierText(u.username).toLowerCase() === cleanUsername);
+      if (existingIdx === -1 && rawUname) {
+        existingIdx = db.users.findIndex((u) => normalizeIdentifierText(u.username).toLowerCase() === rawUname);
       }
       if (existingIdx === -1) {
         existingIdx = db.users.findIndex(
-          (u) => u.fullName.replace(/\s+/g, '') === String(item.fullName).replace(/\s+/g, '')
+          (u) => u.fullName.replace(/\s+/g, '') === cleanFullName.replace(/\s+/g, '')
         );
       }
 
       const existing = existingIdx !== -1 ? db.users[existingIdx] : undefined;
+      const targetPosition = item.position !== undefined ? String(item.position).trim() : (existing?.position || '');
+      const resolvedRole = inferRoleFromPosition(targetPosition, item.role || existing?.role);
+
+      if (existing && !canManageTargetRole(req.authUser?.role, existing.role)) {
+        continue;
+      }
+      if (!canManageTargetRole(req.authUser?.role, resolvedRole)) {
+        continue;
+      }
+
+      const isSuperBatchUser =
+        resolvedRole === 'ROLE_SUPER_ADMIN' ||
+        existing?.id === 'usr_admin' ||
+        cleanFullName.includes('กริชพิพัฒน์');
+
+      const cleanUsername =
+        rawUname ||
+        (existing?.username
+          ? normalizeIdentifierText(existing.username)
+          : isSuperBatchUser
+            ? 'kritpipat'
+            : extractFirstName(cleanFullName, takenUsernames));
+      if (!cleanUsername) continue;
+      takenUsernames.add(cleanUsername.toLowerCase());
+
       const hasDeptInput = item.departmentId !== undefined || item.departmentName !== undefined;
       const dept = hasDeptInput
         ? db.departments.find(
@@ -3256,34 +3909,39 @@ async function startServer() {
       }
 
       const cleanPw = item.password !== undefined ? normalizePasswordText(item.password) : '';
+      const defaultBatchPw = isSuperBatchUser ? 'Krit@2026' : '1234';
 
       if (existingIdx !== -1 && existing) {
         const duplicateUsername = db.users.some(
-          (u) => u.id !== existing.id && normalizeIdentifierText(u.username).toLowerCase() === cleanUsername
+          (u) => u.id !== existing.id && normalizeIdentifierText(u.username).toLowerCase() === cleanUsername.toLowerCase()
         );
         const nextHash =
           cleanPw !== ''
             ? await hashPassword(cleanPw)
-            : existing.passwordHash || (existing.password ? await hashPassword(normalizePasswordText(existing.password)) : await hashPassword('123456'));
+            : existing.passwordHash || (existing.password ? await hashPassword(normalizePasswordText(existing.password)) : await hashPassword(defaultBatchPw));
+        const nextActive = item.status ? item.status !== 'inactive' : existing.is_active !== false && existing.status !== 'inactive';
         const updatedUser: User = {
           ...existing,
           username: duplicateUsername ? existing.username : cleanUsername,
-          fullName: String(item.fullName).trim(),
-          role: item.role && ['admin', 'employee', 'volunteer'].includes(item.role) ? item.role : existing.role,
+          fullName: cleanFullName,
+          role: resolvedRole,
           departmentId,
           departmentName,
-          position: item.position !== undefined ? String(item.position).trim() : existing.position,
+          position: targetPosition,
           assignedLocationId,
           assignedLocationName,
           phoneNumber: item.phoneNumber !== undefined ? String(item.phoneNumber).trim() : existing.phoneNumber,
           employeeCode: item.employeeCode ? String(item.employeeCode).trim() : existing.employeeCode,
-          status: item.status || existing.status || 'active',
+          status: nextActive ? 'active' : 'inactive',
+          is_active: nextActive,
           startDate: item.startDate !== undefined ? String(item.startDate).trim() : existing.startDate,
           membershipExpiryDate:
             item.membershipExpiryDate !== undefined ? String(item.membershipExpiryDate).trim() : existing.membershipExpiryDate,
           passwordHash: nextHash,
           passwordDisabled: cleanPw !== '' ? false : existing.passwordDisabled,
+          password_changed: cleanPw !== '' ? true : (existing.password_changed ?? true),
           updatedAt: nowIso,
+          updated_at: nowIso,
         };
         delete updatedUser.password;
         db.users[existingIdx] = updatedUser;
@@ -3310,27 +3968,37 @@ async function startServer() {
         updatedCount++;
       } else {
         const newUid = item.id || `usr_${Date.now().toString(36)}_${Math.random().toString(36).substring(2, 6)}`;
-        const passwordHash = await hashPassword(cleanPw !== '' ? cleanPw : '123456');
+        const passwordHash = await hashPassword(cleanPw || defaultBatchPw);
+        const nextActive = item.status !== 'inactive';
         const createdUser: User = {
           id: newUid,
           username: cleanUsername,
           passwordHash,
           passwordDisabled: false,
-          fullName: String(item.fullName).trim(),
-          role: (item.role && ['admin', 'employee', 'volunteer'].includes(item.role) ? item.role : 'employee') as any,
+          fullName: cleanFullName,
+          role: resolvedRole,
           departmentId,
           departmentName,
-          position: item.position ? String(item.position).trim() : '',
+          position: targetPosition,
           assignedLocationId,
           assignedLocationName,
           phoneNumber: item.phoneNumber ? String(item.phoneNumber).trim() : '',
           employeeCode: item.employeeCode ? String(item.employeeCode).trim() : `EMP-${Math.floor(100 + Math.random() * 900)}`,
-          status: item.status === 'inactive' ? 'inactive' : 'active',
+          status: nextActive ? 'active' : 'inactive',
+          is_active: nextActive,
+          account_locked: false,
+          login_attempt: 0,
+          password_changed: true,
+          refresh_token: null,
+          last_login: '',
+          last_logout: '',
           startDate: item.startDate ? String(item.startDate).trim() : getThaiDateTime(new Date()).dateStr,
           membershipExpiryDate: item.membershipExpiryDate ? String(item.membershipExpiryDate).trim() : '',
           documents: [],
           createdAt: nowIso,
+          created_at: nowIso,
           updatedAt: nowIso,
+          updated_at: nowIso,
         };
         if (db.deletedIds?.users?.[createdUser.id]) {
           delete db.deletedIds.users[createdUser.id];
@@ -3342,6 +4010,13 @@ async function startServer() {
           id: createdUser.id,
           data: createdUser,
           timestamp: nowIso,
+        });
+        createdCredentials.push({
+          id: createdUser.id,
+          username: createdUser.username,
+          fullName: createdUser.fullName,
+          role: createdUser.role,
+          requirePasswordChange: createdUser.password_changed === false,
         });
         importedCount++;
       }
@@ -3372,6 +4047,7 @@ async function startServer() {
       importedCount,
       updatedCount,
       totalUsers: db.users.length,
+      createdAccounts: createdCredentials,
     });
   });
 
@@ -3394,14 +4070,26 @@ async function startServer() {
 
     const userIndex = db.users.findIndex((u) => u.id === id);
     if (userIndex === -1) {
-      res.status(404).json({ error: 'ไม่พบข้อมูลผู้ใช้งานนี้' });
+      res.status(404).json({ error: 'ไม่พบข้อมูลที่ต้องการ' });
       return;
     }
 
     const nowIso = new Date().toISOString();
     const target = db.users[userIndex];
-    const prevRole = target.role;
+    if (!canManageTargetRole(req.authUser?.role, target.role)) {
+      res.status(403).json({ error: 'ท่านไม่มีสิทธิ์เข้าถึงข้อมูลนี้', code: 'FORBIDDEN' });
+      return;
+    }
+
+    const prevRole = normalizeRole(target.role, target.position);
     const prevStatus = target.status;
+
+    const nextPosition = position !== undefined ? String(position).trim() : target.position;
+    const resolvedNextRole = role !== undefined ? inferRoleFromPosition(nextPosition, role) : inferRoleFromPosition(nextPosition, prevRole);
+    if (resolvedNextRole !== prevRole && !canManageTargetRole(req.authUser?.role, resolvedNextRole)) {
+      res.status(403).json({ error: 'ท่านไม่มีสิทธิ์เข้าถึงข้อมูลนี้', code: 'FORBIDDEN' });
+      return;
+    }
 
     let nextUsername = target.username;
     const candidateUsername = username !== undefined ? normalizeIdentifierText(username).toLowerCase() : '';
@@ -3450,6 +4138,8 @@ async function startServer() {
       cleanedPasswordUpdate !== ''
         ? await hashPassword(cleanedPasswordUpdate)
         : target.passwordHash;
+    const nextStatus: 'active' | 'inactive' =
+      status === 'inactive' || status === 'active' ? status : target.status;
 
     db.users[userIndex] = {
       ...target,
@@ -3457,19 +4147,22 @@ async function startServer() {
       fullName: fullName !== undefined ? String(fullName).trim() : target.fullName,
       passwordHash: nextPasswordHash,
       passwordDisabled: cleanedPasswordUpdate !== '' ? false : target.passwordDisabled,
-      role: role && ['admin', 'employee', 'volunteer'].includes(role) ? role : target.role,
+      password_changed: cleanedPasswordUpdate !== '' ? true : target.password_changed,
+      role: resolvedNextRole,
       departmentId: deptId,
       departmentName: deptName,
-      position: position !== undefined ? String(position).trim() : target.position,
+      position: nextPosition,
       assignedLocationId: nextAssignedLocationId,
       assignedLocationName,
       phoneNumber: phoneNumber !== undefined ? String(phoneNumber).trim() : target.phoneNumber,
       employeeCode: employeeCode !== undefined ? String(employeeCode).trim() : target.employeeCode,
-      status: status ? status : target.status,
+      status: nextStatus,
+      is_active: nextStatus === 'active',
       startDate: startDate !== undefined ? String(startDate).trim() : target.startDate,
       membershipExpiryDate:
         membershipExpiryDate !== undefined ? String(membershipExpiryDate).trim() : target.membershipExpiryDate,
       updatedAt: nowIso,
+      updated_at: nowIso,
     };
     delete db.users[userIndex].password;
 
@@ -3538,12 +4231,17 @@ async function startServer() {
     const { id } = req.params;
     const user = db.users.find((u) => u.id === id);
     if (!user) {
-      res.status(404).json({ error: 'ไม่พบผู้ใช้งาน' });
+      res.status(404).json({ error: 'ไม่พบข้อมูลที่ต้องการ' });
       return;
     }
 
-    if (user.username === 'admin') {
-      res.status(400).json({ error: 'ไม่สามารถลบบัญชีผู้ดูแลระบบหลัก (Admin) ได้' });
+    if (!canManageTargetRole(req.authUser?.role, user.role)) {
+      res.status(403).json({ error: 'ท่านไม่มีสิทธิ์เข้าถึงข้อมูลนี้', code: 'FORBIDDEN' });
+      return;
+    }
+
+    if (isSuperAdminRole(user.role) || user.id === req.authUser?.id) {
+      res.status(400).json({ error: 'ไม่สามารถลบบัญชี Super Admin หรือบัญชีที่ใช้งานอยู่ได้' });
       return;
     }
 
@@ -3581,7 +4279,7 @@ async function startServer() {
     let results = [...db.attendance];
 
     // Enforce strict data isolation: non-admin users only read their own attendance records
-    if (req.authUser?.role !== 'admin') {
+    if (!isAdminRole(req.authUser?.role)) {
       results = results.filter((r) => r.userId === req.authUser?.id);
     } else if (userId) {
       results = results.filter((r) => r.userId === String(userId));
@@ -3590,7 +4288,8 @@ async function startServer() {
       results = results.filter((r) => r.departmentId === String(departmentId));
     }
     if (role) {
-      results = results.filter((r) => r.userRole === String(role));
+      const targetRole = normalizeRole(String(role));
+      results = results.filter((r) => normalizeRole(r.userRole) === targetRole);
     }
     if (type) {
       results = results.filter((r) => r.type === String(type));
@@ -3617,7 +4316,7 @@ async function startServer() {
     }
     const found = db.attendance.find((r) => (r.qrVerificationCode || '').toUpperCase() === code);
     if (!found) {
-      res.status(404).json({ valid: false, error: 'ไม่พบข้อมูลการลงเวลานี้ในระบบ' });
+      res.status(404).json({ valid: false, error: 'ไม่พบข้อมูลที่ต้องการ' });
       return;
     }
     res.json({
@@ -3626,7 +4325,7 @@ async function startServer() {
         id: found.id,
         qrVerificationCode: found.qrVerificationCode,
         userName: found.userName,
-        userRole: found.userRole,
+        userRole: normalizeRole(found.userRole),
         departmentName: found.departmentName,
         type: found.type,
         date: found.date,
@@ -3662,8 +4361,8 @@ async function startServer() {
         return;
       }
 
-      if (req.authUser?.role !== 'admin' && String(userId) !== req.authUser?.id) {
-        res.status(403).json({ error: 'ไม่มีสิทธิ์ลงเวลาแทนผู้ใช้งานอื่น' });
+      if (!isAdminRole(req.authUser?.role) && String(userId) !== req.authUser?.id) {
+        res.status(403).json({ error: 'ท่านไม่มีสิทธิ์เข้าถึงข้อมูลนี้', code: 'FORBIDDEN' });
         return;
       }
 
@@ -3815,7 +4514,8 @@ async function startServer() {
 
       // Department-targeted LINE Notify message
       const typeThai = newRecord.type === 'check_in' ? '🟢 บันทึกเวลาเข้างาน (Check-In)' : '🔴 บันทึกเวลาออกงาน (Check-Out)';
-      const roleThai = user.role === 'volunteer' ? '🤝 อาสาสมัคร' : (user.role === 'admin' ? '👑 ผู้ดูแลระบบ' : '💼 พนักงาน');
+      const normalizedUserRole = normalizeRole(user.role, user.position);
+      const roleThai = normalizedUserRole === 'ROLE_VOLUNTEER' ? '🤝 อาสาสมัคร' : isAdminRole(normalizedUserRole) ? '👑 ผู้ดูแลระบบ' : '💼 พนักงาน';
       const mapsUrl = `https://www.google.com/maps?q=${newRecord.latitude},${newRecord.longitude}`;
 
       const geofenceStatusText = matchedWorkLocation
@@ -3907,7 +4607,7 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
       let allFirestoreSynced = true;
 
       for (const rec of records) {
-        if (req.authUser?.role !== 'admin' && String(rec.userId) !== req.authUser?.id) {
+        if (!isAdminRole(req.authUser?.role) && String(rec.userId) !== req.authUser?.id) {
           continue;
         }
         const recClientId = String(rec.clientRecordId || rec.id || '');
@@ -3929,7 +4629,7 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
           id: recordId,
           clientRecordId: recClientId || recordId,
           userName: user?.fullName || rec.userName,
-          userRole: user?.role || rec.userRole || 'employee',
+          userRole: normalizeRole(user?.role || rec.userRole, user?.position),
           departmentId: user?.departmentId || rec.departmentId,
           departmentName: user?.departmentName || rec.departmentName,
           address: rec.address || MANDATORY_CHECKIN_LOCATION.address,
@@ -4459,7 +5159,7 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
         action: 'BACKUP_CREATE',
         username: 'system-scheduler',
         actorName: 'ระบบสำรองข้อมูลอัตโนมัติ (00:00 น.)',
-        role: 'admin',
+        role: 'ROLE_SUPER_ADMIN',
         targetId: filename,
         targetName: filename,
         status: 'success',
@@ -4753,7 +5453,9 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
           if (!restored.passwordHash && !restored.passwordDisabled) {
             restored.passwordHash =
               existingHashesById.get(restored.id) ||
-              (restored.username === 'admin' ? defaultUsers[0].passwordHash : hashPasswordSync('123456'));
+              (restored.username === 'admin' || restored.id === 'usr_admin'
+                ? defaultUsers[0].passwordHash
+                : hashPasswordSync('1234'));
           }
           delete restored.password;
           return restored;
@@ -4822,9 +5524,15 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
         }
       });
 
-      const adminFound = db.users.some((u) => u.username === 'admin');
+      const adminFound = db.users.some(
+        (u) =>
+          u.id === 'usr_admin' ||
+          u.username === 'กริชพิพัฒน์' ||
+          u.username?.toLowerCase() === 'kritpipat' ||
+          isSuperAdminRole(u.role)
+      );
       if (!adminFound) {
-        db.users.unshift(defaultUsers[0]);
+        db.users.unshift({ ...defaultUsers[0] });
         repaired = true;
       }
 
@@ -4844,8 +5552,13 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
         },
       });
     } catch (err: any) {
-      res.status(500).json({ error: 'ตรวจสอบฐานข้อมูลไม่สำเร็จ' });
+      res.status(500).json({ error: 'เกิดข้อผิดพลาดของระบบ กรุณาติดต่อผู้ดูแลระบบ' });
     }
+  });
+
+  // JSON 404 handler for unmatched API routes
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'ไม่พบข้อมูลที่ต้องการ', code: 'NOT_FOUND' });
   });
 
   // Graceful shutdown: save DB and close Firestore gRPC channel before process exit
@@ -4888,6 +5601,20 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
+
+  // Global Express Error Middleware
+  app.use((err: any, req: Request, res: Response, _next: NextFunction) => {
+    console.error('Unhandled Express error:', err);
+    if (res.headersSent) return;
+    if (req.path.startsWith('/api')) {
+      res.status(err?.status || 500).json({
+        error: 'เกิดข้อผิดพลาดของระบบ กรุณาติดต่อผู้ดูแลระบบ',
+        code: 'INTERNAL_SERVER_ERROR',
+      });
+      return;
+    }
+    res.status(err?.status || 500).send('เกิดข้อผิดพลาดของระบบ กรุณาติดต่อผู้ดูแลระบบ');
+  });
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`🚀 Smart Attendance Server running on http://0.0.0.0:${PORT}`);

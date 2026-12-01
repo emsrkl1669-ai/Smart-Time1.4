@@ -25,7 +25,7 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
-const DEFAULT_SESSION_TIMEOUT_MS = 120 * 60 * 1000; // 120 minutes
+const DEFAULT_SESSION_TIMEOUT_MS = 480 * 60 * 1000; // 8 hours (480 minutes)
 const PROACTIVE_REFRESH_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {

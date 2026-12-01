@@ -109,10 +109,13 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onLoginSuccess }) => {
 
   const displayedError = errorMsg || sessionError;
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    const cleanedUsername = normalizeIdentifier(username ?? '');
-    const cleanedPassword = normalizePassword(password ?? '');
+    const formData = new FormData(e.currentTarget);
+    const rawUsername = username || String(formData.get('username') ?? '');
+    const rawPassword = password || String(formData.get('password') ?? '');
+    const cleanedUsername = normalizeIdentifier(rawUsername);
+    const cleanedPassword = normalizePassword(rawPassword);
 
     if (!cleanedUsername || !cleanedPassword) {
       setErrorMsg('กรุณากรอก Username และ Password');

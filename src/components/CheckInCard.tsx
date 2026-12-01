@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { LogIn, LogOut, Clock, Calendar, CheckCircle, ShieldAlert, Sparkles, Building2, Bell, MapPin, Smartphone, QrCode, HeartHandshake } from 'lucide-react';
-import { User, AttendanceType, WorkLocation } from '../types';
+import { User, AttendanceType, WorkLocation, isAdminRole, isSuperAdminRole, isVolunteerRole } from '../types';
 import { CameraCapture } from './CameraCapture';
 import { LocationPicker, LocationData } from './LocationPicker';
 import { api, isOnline } from '../services/api';
@@ -137,7 +137,9 @@ export const CheckInCard: React.FC<CheckInCardProps> = ({
     }
   };
 
-  const isVolunteer = currentUser.role === 'volunteer';
+  const isVolunteer = isVolunteerRole(currentUser.role);
+  const isSuperAdmin = isSuperAdminRole(currentUser.role);
+  const isAdmin = isAdminRole(currentUser.role);
 
   return (
     <div className="bg-white rounded-3xl border border-slate-200 overflow-hidden shadow-xs w-full min-w-0">
@@ -147,9 +149,9 @@ export const CheckInCard: React.FC<CheckInCardProps> = ({
           <div className="min-w-0">
             <div className="flex items-center gap-2 mb-2 flex-wrap">
               <span className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${
-                isVolunteer ? 'bg-emerald-500 text-white' : (currentUser.role === 'admin' ? 'bg-amber-500 text-white' : 'bg-indigo-500 text-white')
+                isVolunteer ? 'bg-emerald-500 text-white' : isSuperAdmin ? 'bg-purple-600 text-white' : isAdmin ? 'bg-amber-500 text-white' : 'bg-indigo-500 text-white'
               }`}>
-                {isVolunteer ? '🤝 อาสาสมัคร' : (currentUser.role === 'admin' ? '👑 ผู้ดูแลระบบ' : '💼 พนักงาน')}
+                {isVolunteer ? '🤝 อาสาสมัคร' : isSuperAdmin ? '🛡️ Super Admin' : isAdmin ? '👑 ผู้ดูแลระบบ' : '💼 พนักงาน'}
               </span>
               <span className="text-xs bg-white/10 px-2.5 py-0.5 rounded-full text-slate-200 flex items-center gap-1 max-w-full">
                 <Building2 className="w-3 h-3 text-sky-400 shrink-0" />

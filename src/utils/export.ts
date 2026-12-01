@@ -1,7 +1,7 @@
 import * as XLSX from 'xlsx';
 import { jsPDF } from 'jspdf';
 import QRCode from 'qrcode';
-import { AttendanceRecord, User } from '../types';
+import { AttendanceRecord, User, getRoleLabelThai, isVolunteerRole } from '../types';
 import { getThaiDateTime } from './thaiTime';
 
 const THAI_CANVAS_FONT = 'Kanit, "Noto Sans Thai", "Sarabun", "Thonburi", "Leelawadee UI", "Segoe UI", sans-serif';
@@ -82,7 +82,7 @@ export function exportToExcel(records: AttendanceRecord[], filename = 'attendanc
     'วันที่': r.date,
     'เวลา': r.time,
     'ชื่อ-นามสกุล': r.userName,
-    'สิทธิ์/บทบาท': r.userRole === 'volunteer' ? 'อาสาสมัคร' : r.userRole === 'admin' ? 'ผู้ดูแลระบบ' : 'พนักงาน',
+    'สิทธิ์/บทบาท': getRoleLabelThai(r.userRole),
     'แผนก/สังกัด': r.departmentName,
     'ประเภท': r.type === 'check_in' ? 'เข้างาน (Check-In)' : 'ออกงาน (Check-Out)',
     'สถานที่บันทึก': r.locationName,
@@ -143,7 +143,7 @@ export function exportPersonnelToExcel(users: User[], filename = `personnel_dire
     'รหัสพนักงาน/อาสา': u.employeeCode || '-',
     'Username': u.username,
     'ชื่อ-นามสกุล': u.fullName,
-    'สิทธิ์การใช้งาน': u.role === 'admin' ? 'ผู้ดูแลระบบ' : u.role === 'volunteer' ? 'อาสาสมัคร' : 'พนักงาน',
+    'สิทธิ์การใช้งาน': getRoleLabelThai(u.role),
     'แผนก/สังกัด': u.departmentName || '-',
     'ตำแหน่ง': u.position || '-',
     'เบอร์โทรศัพท์': u.phoneNumber || '-',
@@ -211,7 +211,7 @@ export function exportToCSV(records: AttendanceRecord[], filename = 'attendance_
     `"${r.date}"`,
     `"${r.time}"`,
     `"${r.userName.replace(/"/g, '""')}"`,
-    `"${r.userRole === 'volunteer' ? 'อาสาสมัคร' : r.userRole === 'admin' ? 'ผู้ดูแลระบบ' : 'พนักงาน'}"`,
+    `"${getRoleLabelThai(r.userRole)}"`,
     `"${r.departmentName.replace(/"/g, '""')}"`,
     `"${r.type === 'check_in' ? 'เข้างาน' : 'ออกงาน'}"`,
     `"${r.locationName.replace(/"/g, '""')}"`,
@@ -292,7 +292,7 @@ export async function exportToPDF(
   const thaiNow = getThaiDateTime();
   const totalCheckIns = records.filter((r) => r.type === 'check_in').length;
   const totalCheckOuts = records.filter((r) => r.type === 'check_out').length;
-  const volunteersCount = records.filter((r) => r.userRole === 'volunteer').length;
+  const volunteersCount = records.filter((r) => isVolunteerRole(r.userRole)).length;
 
   const loadedImages = await Promise.all(records.map((r) => loadImageAsync(r.photo)));
   const rowQrImages = await Promise.all(
@@ -491,9 +491,8 @@ export async function exportToPDF(
         ctx.fillStyle = '#0f172a';
         ctx.font = `bold 15px ${THAI_CANVAS_FONT}`;
         ctx.fillText(truncateTextToFit(ctx, rec.userName, cols[3].width - 20), rx + 12, rowY + 32);
-        const roleLabel =
-          rec.userRole === 'volunteer' ? 'อาสาสมัคร' : rec.userRole === 'admin' ? 'ผู้ดูแลระบบ' : 'พนักงาน';
-        ctx.fillStyle = rec.userRole === 'volunteer' ? '#047857' : '#4338ca';
+        const roleLabel = getRoleLabelThai(rec.userRole);
+        ctx.fillStyle = isVolunteerRole(rec.userRole) ? '#047857' : '#4338ca';
         ctx.font = `13px ${THAI_CANVAS_FONT}`;
         ctx.fillText(
           truncateTextToFit(ctx, `${roleLabel} • ${rec.departmentName || '-'}`, cols[3].width - 20),

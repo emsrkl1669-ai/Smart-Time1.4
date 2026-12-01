@@ -26,7 +26,8 @@
         "passwordHash": { "type": "string" },
         "passwordDisabled": { "type": "boolean" },
         "fullName": { "type": "string" },
-        "role": { "type": "string", "enum": ["admin", "employee", "volunteer"] },
+        "role": { "type": "string", "enum": ["ROLE_SUPER_ADMIN", "ROLE_ADMIN", "ROLE_EMPLOYEE", "ROLE_VOLUNTEER", "admin", "employee", "volunteer"] },
+        "permissions": { "type": "array", "items": { "type": "string" } },
         "departmentId": { "type": "string" },
         "departmentName": { "type": "string" },
         "position": { "type": "string" },
@@ -34,6 +35,13 @@
         "phoneNumber": { "type": "string" },
         "profileImage": { "type": "string" },
         "status": { "type": "string", "enum": ["active", "inactive"] },
+        "is_active": { "type": "boolean" },
+        "account_locked": { "type": "boolean" },
+        "login_attempt": { "type": "number" },
+        "password_changed": { "type": "boolean" },
+        "refresh_token": { "type": "string" },
+        "last_login": { "type": "string" },
+        "last_logout": { "type": "string" },
         "startDate": { "type": "string" },
         "membershipExpiryDate": { "type": "string" },
         "documents": {
@@ -44,7 +52,9 @@
         "lastLoginIp": { "type": "string" },
         "lastLoginDevice": { "type": "string" },
         "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" }
+        "created_at": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "updated_at": { "type": "string" }
       },
       "required": ["id", "username", "fullName", "role", "departmentId", "departmentName"]
     },
@@ -94,7 +104,7 @@
         "clientRecordId": { "type": "string" },
         "userId": { "type": "string" },
         "userName": { "type": "string" },
-        "userRole": { "type": "string", "enum": ["admin", "employee", "volunteer"] },
+        "userRole": { "type": "string", "enum": ["ROLE_SUPER_ADMIN", "ROLE_ADMIN", "ROLE_EMPLOYEE", "ROLE_VOLUNTEER", "admin", "employee", "volunteer"] },
         "departmentId": { "type": "string" },
         "departmentName": { "type": "string" },
         "type": { "type": "string", "enum": ["check_in", "check_out"] },

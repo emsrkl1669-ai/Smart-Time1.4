@@ -1,4 +1,5 @@
 import {
+  Role,
   User,
   UserDocument,
   Department,
@@ -9,6 +10,8 @@ import {
   WorkLocation,
   AuditLogEntry,
   BackupSnapshotInfo,
+  normalizeRole,
+  isAdminRole,
 } from '../types';
 import { getThaiDateTime, setServerTimeOffset } from '../utils/thaiTime';
 import {
@@ -161,7 +164,7 @@ export function clearAuthTokens() {
 export interface DecodedJwtPayload {
   sub?: string;
   username?: string;
-  role?: 'admin' | 'employee' | 'volunteer';
+  role?: Role | string;
   type?: 'access' | 'refresh';
   exp?: number;
   iat?: number;
@@ -200,13 +203,15 @@ function buildOfflineUserFromToken(token: string): User | null {
     const parts = token.split('_');
     const userId = parts.length >= 4 ? parts.slice(2, -1).join('_') : '';
     if (!userId) return null;
+    const isSuper = userId === 'usr_admin';
+    const isAdmin = isSuper || userId === 'usr_001_sataporn' || userId === 'usr_003_aleena';
     return {
       id: userId,
-      username: userId,
-      fullName: 'ผู้ใช้งาน (ออฟไลน์)',
-      role: 'employee',
-      departmentId: 'dep_general',
-      departmentName: 'ทั่วไป',
+      username: isSuper ? 'kritpipat' : userId,
+      fullName: isAdmin ? 'ผู้ดูแลระบบ (ออฟไลน์)' : 'ผู้ใช้งาน (ออฟไลน์)',
+      role: isSuper ? 'ROLE_SUPER_ADMIN' : isAdmin ? 'ROLE_ADMIN' : 'ROLE_EMPLOYEE',
+      departmentId: isAdmin ? 'dep_admin_mgmt' : 'dep_general',
+      departmentName: isAdmin ? 'บริหาร' : 'ทั่วไป',
       position: '',
       phoneNumber: '',
       employeeCode: '',
@@ -220,7 +225,7 @@ function buildOfflineUserFromToken(token: string): User | null {
     id: payload.sub,
     username: payload.username || payload.sub,
     fullName: payload.username || 'ผู้ใช้งาน',
-    role: payload.role || 'employee',
+    role: normalizeRole(payload.role),
     departmentId: 'dep_general',
     departmentName: 'ทั่วไป',
     position: '',
@@ -511,7 +516,13 @@ export async function freshFetch(
         }
       }
 
-      if (bodyClone?.code === 'TOKEN_EXPIRED' || bodyClone?.code === 'UNAUTHORIZED') {
+      if (
+        bodyClone?.code === 'TOKEN_EXPIRED' ||
+        bodyClone?.code === 'UNAUTHORIZED' ||
+        bodyClone?.code === 'INVALID_TOKEN' ||
+        bodyClone?.code === 'USER_NOT_FOUND' ||
+        !bodyClone?.code
+      ) {
         clearAuthTokens();
         sessionExpiredHandler?.('เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่');
       }
@@ -651,6 +662,19 @@ export const api = {
         clearAuthTokens();
         return { valid: false, user: null, expired: true };
       }
+
+      // If Express backend is active on this origin, do not trap user in stale fb_token_ (which Express rejects with 401)
+      try {
+        const statusRes = await performFetchWithTimeout(apiUrl('/api/auth/status'), { method: 'GET' }, 5000, null);
+        const statusCt = statusRes.headers.get('content-type') || '';
+        if (statusRes.ok && statusCt.includes('application/json')) {
+          clearAuthTokens();
+          return { valid: false, user: null, expired: true };
+        }
+      } catch {
+        // Static hosting or unreachable backend; continue with Firestore verification
+      }
+
       const fbCheck = await verifyUserWithFirestore(offlineUser.id);
       if (fbCheck.checked && fbCheck.valid && fbCheck.user) {
         memoryUser = fbCheck.user;
@@ -660,8 +684,11 @@ export const api = {
         clearAuthTokens();
         return { valid: false, user: null, expired: true };
       }
-      memoryUser = memoryUser || offlineUser;
-      return { valid: true, user: memoryUser };
+      if (memoryUser) {
+        return { valid: true, user: memoryUser };
+      }
+      clearAuthTokens();
+      return { valid: false, user: null };
     }
 
     try {
@@ -681,7 +708,7 @@ export const api = {
         }
       }
 
-      if (isJson && res.status === 401) {
+      if (isJson && (res.status === 401 || res.status === 403)) {
         clearAuthTokens();
         return { valid: false, user: null, expired: true };
       }
@@ -699,21 +726,23 @@ export const api = {
             clearAuthTokens();
             return { valid: false, user: null, expired: true };
           }
-          memoryUser = memoryUser || fallbackUser;
-          return { valid: true, user: memoryUser };
+          if (!isTokenExpired(token)) {
+            memoryUser = memoryUser || fallbackUser;
+            return { valid: true, user: memoryUser };
+          }
         }
       }
     } catch {
-      const fallbackUser = memoryUser || buildOfflineUserFromToken(token);
-      if (fallbackUser && !isTokenExpired(token)) {
-        memoryUser = fallbackUser;
-        return { valid: true, user: fallbackUser };
-      }
       if (getRefreshToken()) {
         const refreshed = await refreshAccessTokenSingleFlight();
         if (refreshed?.user) {
           return { valid: true, user: refreshed.user, sessionTimeoutMs: refreshed.sessionTimeoutMs };
         }
+      }
+      const fallbackUser = memoryUser || buildOfflineUserFromToken(token);
+      if (fallbackUser && !isTokenExpired(token)) {
+        memoryUser = fallbackUser;
+        return { valid: true, user: fallbackUser };
       }
       clearAuthTokens();
       return { valid: false, user: null, expired: true };
@@ -724,6 +753,7 @@ export const api = {
       memoryUser = fallbackUser;
       return { valid: true, user: fallbackUser };
     }
+    clearAuthTokens();
     return { valid: false, user: null };
   },
 
@@ -816,6 +846,10 @@ export const api = {
             throw new Error(serverErr || 'รหัสผ่านไม่ถูกต้อง');
           }
           if (res.status === 403) {
+            if (code === 'HTTPS_REQUIRED') {
+              backendStaticFallback = true;
+              break;
+            }
             throw new Error(serverErr || 'บัญชีผู้ใช้นี้ถูกระงับการใช้งาน กรุณาติดต่อผู้ดูแลระบบ');
           }
           if (res.status === 429) {
@@ -830,8 +864,8 @@ export const api = {
           }
         }
 
-        // Non-JSON (e.g. index.html on Vercel static deploy), 404, or 405 -> static hosting fallback
-        if (!isJson || res.status === 404 || res.status === 405) {
+        // Non-JSON (e.g. index.html on Vercel static deploy), 403 proxy block, 404, or 405 -> static hosting fallback
+        if (!isJson || res.status === 404 || res.status === 405 || res.status === 403) {
           backendStaticFallback = true;
           break;
         }
@@ -843,6 +877,8 @@ export const api = {
           msg === 'เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่' ||
           msg === 'กรุณากรอก Username และ Password' ||
           msg.includes('ถูกระงับการใช้งาน') ||
+          msg.includes('ถูกล็อก') ||
+          msg.includes('ถูกลบ/ปิดใช้งาน') ||
           msg.includes('ผิดพลาดหลายครั้งเกินไป') ||
           msg.includes('เซิร์ฟเวอร์ขัดข้องชั่วคราว') ||
           msg.includes('HTTPS')
@@ -876,7 +912,7 @@ export const api = {
         if (code === 'PASSWORD_INVALID' || msg.includes('รหัสผ่านไม่ถูกต้อง')) {
           throw new Error('รหัสผ่านไม่ถูกต้อง');
         }
-        if (code === 'ACCOUNT_DISABLED' || msg.includes('ถูกระงับการใช้งาน')) {
+        if (code === 'ACCOUNT_LOCKED' || code === 'ACCOUNT_DISABLED' || msg.includes('ถูกระงับการใช้งาน') || msg.includes('ถูกล็อก')) {
           throw new Error(msg);
         }
         if (code === 'QUOTA_EXCEEDED' || msg.toLowerCase().includes('quota')) {
@@ -913,7 +949,7 @@ export const api = {
   // Users (Fetched from Server / Cloud Firestore only, never from localStorage)
   async getUsers(): Promise<User[]> {
     const cur = this.getCurrentUser();
-    if (cur && cur.role !== 'admin') {
+    if (cur && !isAdminRole(cur.role)) {
       return [cur];
     }
     if (isOnline()) {
@@ -929,7 +965,7 @@ export const api = {
         console.warn('Network/static error loading /api/users, checking Firestore');
       }
 
-      if (cur?.role === 'admin') {
+      if (cur && isAdminRole(cur.role)) {
         const fbUsers = await getUsersFromFirestore();
         if (fbUsers && fbUsers.length > 0) {
           return fbUsers;
@@ -1106,6 +1142,36 @@ export const api = {
       'ลบรหัสผ่านไม่สำเร็จ'
     );
     notifyLocalMutation('users_updated', { removedPasswordId: id });
+    return data.user;
+  },
+
+  async unlockUser(id: string): Promise<User> {
+    const data = await callBackendJson<{ user: User }>(
+      `/api/users/${id}/unlock`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      },
+      'ปลดล็อกบัญชีไม่สำเร็จ'
+    );
+    notifyLocalMutation('users_updated', { unlockedId: id });
+    return data.user;
+  },
+
+  async changeInitialPassword(newPassword: string): Promise<User> {
+    const data = await callBackendJson<{ user: User }>(
+      '/api/auth/change-initial-password',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ newPassword }),
+      },
+      'เปลี่ยนรหัสผ่านเริ่มต้นไม่สำเร็จ'
+    );
+    if (data?.user) {
+      memoryUser = data.user;
+      notifyLocalMutation('users_updated', data.user);
+    }
     return data.user;
   },
 
@@ -1564,7 +1630,7 @@ export const api = {
       clientRecordId,
       userId: payload.userId,
       userName: targetUser?.fullName || user?.fullName || 'ผู้ใช้งาน',
-      userRole: targetUser?.role || user?.role || 'employee',
+      userRole: normalizeRole(targetUser?.role || user?.role, targetUser?.position || user?.position),
       departmentId: targetUser?.departmentId || user?.departmentId || 'dep_general',
       departmentName: targetUser?.departmentName || user?.departmentName || 'ทั่วไป',
       type: payload.type,

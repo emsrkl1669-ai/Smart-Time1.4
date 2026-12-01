@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Department, User, UserDocument } from '../types';
+import { Department, User, UserDocument, isAdminRole, isSuperAdminRole, isEmployeeRole, isVolunteerRole, normalizeRole, getRoleLabelThai } from '../types';
 import { exportPersonnelToExcel } from '../utils/export';
 import { api } from '../services/api';
 import {
@@ -69,7 +69,7 @@ export const AdminPersonnelDirectory: React.FC<AdminPersonnelDirectoryProps> = (
       if (filterDept !== 'all' && u.departmentId !== filterDept && u.departmentName !== filterDept) {
         return false;
       }
-      if (filterRole !== 'all' && u.role !== filterRole) return false;
+      if (filterRole !== 'all' && normalizeRole(u.role) !== filterRole) return false;
       if (filterStatus !== 'all' && u.status !== filterStatus) return false;
 
       if (startDateFrom && (!u.startDate || u.startDate < startDateFrom)) return false;
@@ -115,8 +115,8 @@ export const AdminPersonnelDirectory: React.FC<AdminPersonnelDirectoryProps> = (
 
   const stats = useMemo(() => {
     const active = users.filter((u) => u.status === 'active').length;
-    const volunteers = users.filter((u) => u.role === 'volunteer').length;
-    const employees = users.filter((u) => u.role === 'employee').length;
+    const volunteers = users.filter((u) => isVolunteerRole(u.role)).length;
+    const employees = users.filter((u) => isEmployeeRole(u.role)).length;
     const expiringOrExpired = users.filter((u) => {
       const s = getExpiryState(u.membershipExpiryDate);
       return s === 'soon' || s === 'expired';
@@ -291,9 +291,10 @@ export const AdminPersonnelDirectory: React.FC<AdminPersonnelDirectoryProps> = (
             className="px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
           >
             <option value="all">ทุกประเภทผู้ใช้</option>
-            <option value="employee">พนักงาน / เจ้าหน้าที่</option>
-            <option value="volunteer">อาสาสมัคร</option>
-            <option value="admin">ผู้ดูแลระบบ (Admin)</option>
+            <option value="ROLE_EMPLOYEE">พนักงาน / เจ้าหน้าที่</option>
+            <option value="ROLE_VOLUNTEER">อาสาสมัคร</option>
+            <option value="ROLE_ADMIN">ผู้ดูแลระบบ (Admin)</option>
+            <option value="ROLE_SUPER_ADMIN">Super Admin</option>
           </select>
 
           <select
@@ -405,15 +406,17 @@ export const AdminPersonnelDirectory: React.FC<AdminPersonnelDirectoryProps> = (
                         <div>
                           <span
                             className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold ${
-                              u.role === 'admin'
+                              isSuperAdminRole(u.role)
                                 ? 'bg-purple-100 text-purple-800'
-                                : u.role === 'volunteer'
+                                : isAdminRole(u.role)
+                                ? 'bg-amber-100 text-amber-800'
+                                : isVolunteerRole(u.role)
                                 ? 'bg-emerald-100 text-emerald-800'
                                 : 'bg-indigo-100 text-indigo-800'
                             }`}
                           >
                             <Shield className="w-3 h-3" />
-                            {u.role === 'admin' ? 'Admin' : u.role === 'volunteer' ? 'อาสาสมัคร' : 'พนักงาน'}
+                            {getRoleLabelThai(u.role)}
                           </span>
                         </div>
                         <div className="flex items-center gap-1 flex-wrap">
@@ -426,6 +429,11 @@ export const AdminPersonnelDirectory: React.FC<AdminPersonnelDirectoryProps> = (
                           >
                             {u.status === 'active' ? 'ใช้งานปกติ' : 'ระงับสิทธิ์'}
                           </span>
+                          {u.account_locked && (
+                            <span className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-rose-100 text-rose-700 border border-rose-300">
+                              ถูกล็อกชั่วคราว
+                            </span>
+                          )}
                           {u.passwordDisabled && (
                             <span className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">
                               ลบรหัสผ่านแล้ว

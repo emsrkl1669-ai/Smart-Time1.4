@@ -22,7 +22,7 @@ import {
   Sparkles,
   Info,
 } from 'lucide-react';
-import { User, Department } from '../types';
+import { User, Department, isAdminRole } from '../types';
 import { api, getPublicAppUrl, copyTextToClipboard } from '../services/api';
 
 interface ShareAppModalProps {
@@ -53,7 +53,7 @@ export const ShareAppModal: React.FC<ShareAppModalProps> = ({
   const [showPassword, setShowPassword] = useState(false);
 
   // User selection for credentials distribution
-  const isAdmin = currentUser.role === 'admin';
+  const isAdmin = isAdminRole(currentUser.role);
   const [selectedUserId, setSelectedUserId] = useState<string>(
     targetUser?.id || currentUser.id
   );

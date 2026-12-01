@@ -1,4 +1,138 @@
-export type Role = 'admin' | 'employee' | 'volunteer';
+export type Role =
+  | 'ROLE_SUPER_ADMIN'
+  | 'ROLE_ADMIN'
+  | 'ROLE_EMPLOYEE'
+  | 'ROLE_VOLUNTEER';
+
+export type LegacyRole = 'admin' | 'employee' | 'volunteer';
+export type AnyRole = Role | LegacyRole;
+
+export const VOLUNTEER_POSITION_PREFIXES = [
+  'อาสากู้ชีพ-กู้ภัย',
+  'อาสากู้ชีพ',
+  'อาสากู้ภัย',
+] as const;
+
+export const ROLE_PERMISSIONS: Record<Role, readonly string[]> = {
+  ROLE_SUPER_ADMIN: [
+    'CHECK_IN',
+    'CHECK_OUT',
+    'SELFIE_ATTENDANCE',
+    'VIEW_OWN_REPORT',
+    'CHANGE_PASSWORD',
+    'MANAGE_EMPLOYEES',
+    'MANAGE_VOLUNTEERS',
+    'MANAGE_ADMINS',
+    'RESET_ANY_PASSWORD',
+    'UNLOCK_ACCOUNTS',
+    'MANAGE_SYSTEM',
+    'BACKUP_RESTORE',
+  ],
+  ROLE_ADMIN: [
+    'CHECK_IN',
+    'CHECK_OUT',
+    'SELFIE_ATTENDANCE',
+    'VIEW_OWN_REPORT',
+    'CHANGE_PASSWORD',
+    'MANAGE_EMPLOYEES',
+    'MANAGE_VOLUNTEERS',
+    'RESET_STAFF_PASSWORD',
+    'UNLOCK_ACCOUNTS',
+    'BACKUP_RESTORE',
+  ],
+  ROLE_EMPLOYEE: [
+    'CHECK_IN',
+    'CHECK_OUT',
+    'SELFIE_ATTENDANCE',
+    'VIEW_OWN_REPORT',
+    'CHANGE_PASSWORD',
+  ],
+  ROLE_VOLUNTEER: [
+    'CHECK_IN',
+    'CHECK_OUT',
+    'SELFIE_ATTENDANCE',
+    'VOLUNTEER_MISSION',
+    'OWN_HISTORY',
+  ],
+};
+
+export function hasVolunteerPositionPrefix(position?: string): boolean {
+  const trimmed = String(position || '').trim();
+  if (!trimmed) return false;
+  return VOLUNTEER_POSITION_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+}
+
+export function normalizeRole(role?: string, position?: string): Role {
+  const raw = String(role || '').trim();
+  const upper = raw.toUpperCase();
+  if (upper === 'ROLE_SUPER_ADMIN' || upper === 'SUPER_ADMIN' || upper === 'SUPERADMIN') {
+    return 'ROLE_SUPER_ADMIN';
+  }
+  if (upper === 'ROLE_ADMIN' || upper === 'ADMIN') {
+    return 'ROLE_ADMIN';
+  }
+  if (upper === 'ROLE_VOLUNTEER' || upper === 'VOLUNTEER') {
+    return 'ROLE_VOLUNTEER';
+  }
+  if (hasVolunteerPositionPrefix(position)) {
+    return 'ROLE_VOLUNTEER';
+  }
+  return 'ROLE_EMPLOYEE';
+}
+
+export function inferRoleFromPosition(position?: string, requestedRole?: string): Role {
+  const normalized = normalizeRole(requestedRole, position);
+  if (normalized === 'ROLE_SUPER_ADMIN' || normalized === 'ROLE_ADMIN') {
+    return normalized;
+  }
+  if (hasVolunteerPositionPrefix(position)) {
+    return 'ROLE_VOLUNTEER';
+  }
+  return normalized;
+}
+
+export function isSuperAdminRole(role?: string): boolean {
+  return normalizeRole(role) === 'ROLE_SUPER_ADMIN';
+}
+
+export function isAdminRole(role?: string): boolean {
+  const r = normalizeRole(role);
+  return r === 'ROLE_SUPER_ADMIN' || r === 'ROLE_ADMIN';
+}
+
+export function isVolunteerRole(role?: string): boolean {
+  return normalizeRole(role) === 'ROLE_VOLUNTEER';
+}
+
+export function isEmployeeRole(role?: string): boolean {
+  return normalizeRole(role) === 'ROLE_EMPLOYEE';
+}
+
+export function canManageTargetRole(actorRole?: string, targetRole?: string): boolean {
+  const actor = normalizeRole(actorRole);
+  const target = normalizeRole(targetRole);
+  if (actor === 'ROLE_SUPER_ADMIN') {
+    return true;
+  }
+  if (actor === 'ROLE_ADMIN') {
+    return target === 'ROLE_EMPLOYEE' || target === 'ROLE_VOLUNTEER';
+  }
+  return false;
+}
+
+export function getRoleLabelThai(role?: string): string {
+  switch (normalizeRole(role)) {
+    case 'ROLE_SUPER_ADMIN':
+      return 'Super Admin';
+    case 'ROLE_ADMIN':
+      return 'ผู้ดูแลระบบ (Admin)';
+    case 'ROLE_VOLUNTEER':
+      return 'อาสาสมัคร';
+    case 'ROLE_EMPLOYEE':
+    default:
+      return 'พนักงาน';
+  }
+}
 
 export type AttendanceType = 'check_in' | 'check_out';
 
@@ -35,6 +169,7 @@ export interface User {
   passwordDisabled?: boolean;
   fullName: string;
   role: Role;
+  permissions?: readonly string[];
   departmentId: string;
   departmentName: string;
   position: string;
@@ -44,6 +179,13 @@ export interface User {
   employeeCode: string;
   avatarUrl?: string;
   status: 'active' | 'inactive';
+  is_active?: boolean;
+  account_locked?: boolean;
+  login_attempt?: number;
+  password_changed?: boolean;
+  refresh_token?: string | null;
+  last_login?: string;
+  last_logout?: string;
   startDate?: string;              // YYYY-MM-DD วันเริ่มงาน
   membershipExpiryDate?: string;   // YYYY-MM-DD วันหมดอายุสมาชิก/บัตรอาสา
   documents?: UserDocument[];      // เอกสารแนบของผู้ใช้งาน
@@ -51,7 +193,9 @@ export interface User {
   lastLoginIp?: string;
   lastLoginDevice?: string;
   createdAt: string;
+  created_at?: string;
   updatedAt?: string;
+  updated_at?: string;
 }
 
 export interface Department {
@@ -133,13 +277,17 @@ export interface AuthResponse {
   refreshToken?: string;
   expiresIn?: number;
   sessionTimeoutMs?: number;
+  requirePasswordChange?: boolean;
 }
 
 export type AuditAction =
   | 'LOGIN_SUCCESS'
   | 'LOGIN_FAILED'
+  | 'ACCOUNT_LOCKED'
+  | 'ACCOUNT_UNLOCKED'
   | 'TOKEN_REFRESH'
   | 'LOGOUT'
+  | 'PASSWORD_CHANGE'
   | 'PASSWORD_RESET'
   | 'PASSWORD_REMOVE'
   | 'USER_MUTATION'

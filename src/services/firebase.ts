@@ -9,6 +9,9 @@ import {
   setDoc,
   deleteDoc,
   collection,
+  query,
+  where,
+  limit,
   onSnapshot,
   Firestore,
 } from 'firebase/firestore';
@@ -23,6 +26,10 @@ import {
   SystemSettings,
   AuthResponse,
   STANDARD_DEPARTMENTS,
+  ROLE_PERMISSIONS,
+  normalizeRole,
+  inferRoleFromPosition,
+  isSuperAdminRole,
 } from '../types';
 
 // Initialize Firebase App
@@ -249,6 +256,40 @@ function parseFirestoreRestDoc(docObj: any): Record<string, any> | null {
   return parsed;
 }
 
+async function fetchDocViaRest<T>(collectionName: string, docId: string): Promise<T | null> {
+  try {
+    const dbId = encodeURIComponent(firebaseConfig.firestoreDatabaseId || '(default)');
+    const projectId = encodeURIComponent(firebaseConfig.projectId);
+    const key = encodeURIComponent(firebaseConfig.apiKey || '');
+    const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbId}/documents/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}?key=${key}`;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 9000) : null;
+    const res = await fetch(url, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller?.signal,
+    }).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+    if (!res.ok) {
+      if (res.status === 429) {
+        markClientQuotaLimited();
+        throw createAuthError('Firestore free daily quota limit exceeded', 'QUOTA_EXCEEDED');
+      }
+      return null;
+    }
+    const json = await res.json();
+    const parsed = parseFirestoreRestDoc(json);
+    return parsed ? (parsed as T) : null;
+  } catch (err: any) {
+    if (err?.code === 'QUOTA_EXCEEDED' || isQuotaExceededError(err)) {
+      markClientQuotaLimited();
+      throw createAuthError('Firestore free daily quota limit exceeded', 'QUOTA_EXCEEDED');
+    }
+    return null;
+  }
+}
+
 async function fetchCollectionViaRest<T>(collectionName: string): Promise<T[] | null> {
   try {
     const dbId = encodeURIComponent(firebaseConfig.firestoreDatabaseId || '(default)');
@@ -313,8 +354,19 @@ function isBcryptHash(value: unknown): value is string {
 }
 
 function stripSensitiveUserFields(user: User): User {
-  const { password: _pw, passwordHash: _pwh, ...safeUser } = user;
-  return safeUser;
+  const { password: _pw, passwordHash: _pwh, refresh_token: _rt, ...rest } = user;
+  const role = normalizeRole(rest.role, rest.position);
+  const isActive = rest.is_active !== undefined ? Boolean(rest.is_active) : rest.status !== 'inactive';
+  return {
+    ...rest,
+    role,
+    permissions: ROLE_PERMISSIONS[role],
+    status: isActive ? 'active' : 'inactive',
+    is_active: isActive,
+    account_locked: Boolean(rest.account_locked),
+    login_attempt: Number.isFinite(Number(rest.login_attempt)) ? Number(rest.login_attempt) : 0,
+    password_changed: rest.password_changed !== undefined ? Boolean(rest.password_changed) : true,
+  };
 }
 
 function createAuthError(message: string, code: string): Error & { code: string } {
@@ -323,115 +375,272 @@ function createAuthError(message: string, code: string): Error & { code: string 
   return err;
 }
 
+const THAI_HONORIFIC_REGEX =
+  /^(?:ว่าที่\s*ร\.ต\.|ว่าที่ร้อยตรี|ด\.ต\.|ร\.ต\.ต\.|ร\.ต\.ท\.|ร\.ต\.อ\.|พ\.ต\.ต\.|นายแพทย์|แพทย์หญิง|นางสาว|น\.ส\.|นาง|นาย|ด\.ช\.|ด\.ญ\.)\s*/u;
+
+function stripThaiHonorific(name: string): string {
+  return String(name || '')
+    .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, ' ')
+    .trim()
+    .replace(THAI_HONORIFIC_REGEX, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractFirstName(fullName: string): string {
+  const withoutParens = stripThaiHonorific(fullName).replace(/\([^)]*\)/g, '').trim();
+  return (withoutParens.split(/\s+/)[0] || stripThaiHonorific(fullName) || 'user').trim();
+}
+
+function matchesUserIdentifier(u: User, cleanIdentifier: string): boolean {
+  const lowerIdentifier = cleanIdentifier.toLowerCase();
+  const compactIdentifier = cleanIdentifier.replace(/\s+/g, '').toLowerCase();
+  const compactNoParensIdentifier = cleanIdentifier.replace(/\([^)]*\)/g, '').replace(/\s+/g, '').toLowerCase();
+  const digitsIdentifier = cleanIdentifier.replace(/\D/g, '');
+
+  const uId = normalizeIdentifierText(u.id || '').toLowerCase();
+  const uName = normalizeIdentifierText(u.username || '').toLowerCase();
+  const empCode = normalizeIdentifierText(u.employeeCode || '').toLowerCase();
+  const rawFull = normalizeIdentifierText(u.fullName || '');
+  const fullCompact = rawFull.replace(/\s+/g, '').toLowerCase();
+  const fullCompactNoParens = rawFull.replace(/\([^)]*\)/g, '').replace(/\s+/g, '').toLowerCase();
+  const strippedFull = stripThaiHonorific(rawFull);
+  const strippedCompact = strippedFull.replace(/\s+/g, '').toLowerCase();
+  const strippedNoParens = strippedFull.replace(/\([^)]*\)/g, '').replace(/\s+/g, '').toLowerCase();
+  const firstNameLower = extractFirstName(rawFull).toLowerCase();
+  const phoneDigits = String(u.phoneNumber || '').replace(/\D/g, '');
+  const legacyAliasMatch =
+    (uId === 'usr_admin' && (lowerIdentifier === 'kritpipat' || lowerIdentifier === 'admin')) ||
+    (uId === 'usr_001_sataporn' && lowerIdentifier === 'sataporn') ||
+    (uId === 'usr_003_aleena' && lowerIdentifier === 'aleena');
+
+  return (
+    legacyAliasMatch ||
+    (uId !== '' && uId === lowerIdentifier) ||
+    uName === lowerIdentifier ||
+    (firstNameLower !== '' && firstNameLower === compactNoParensIdentifier) ||
+    (empCode !== '' && empCode === lowerIdentifier) ||
+    (compactIdentifier !== '' && (fullCompact === compactIdentifier || strippedCompact === compactIdentifier)) ||
+    (compactNoParensIdentifier !== '' &&
+      (fullCompactNoParens === compactNoParensIdentifier || strippedNoParens === compactNoParensIdentifier)) ||
+    (digitsIdentifier.length >= 6 && phoneDigits !== '' && phoneDigits === digitsIdentifier)
+  );
+}
+
+function getCandidateUserDocIds(cleanIdentifier: string): string[] {
+  const lower = cleanIdentifier.toLowerCase();
+  const compactNoParens = cleanIdentifier.replace(/\([^)]*\)/g, '').replace(/\s+/g, '').toLowerCase();
+  const digits = cleanIdentifier.replace(/\D/g, '');
+  const candidates: string[] = [];
+
+  if (lower.startsWith('usr_')) {
+    candidates.push(cleanIdentifier);
+  }
+  if (
+    lower === 'กริชพิพัฒน์' ||
+    lower === 'kritpipat' ||
+    lower === 'adm-001' ||
+    lower === '03' ||
+    digits === '0947810499' ||
+    compactNoParens.includes('กริชพิพัฒน์')
+  ) {
+    candidates.push('usr_admin');
+  }
+  if (
+    lower === 'ศาตพร' ||
+    lower === 'sataporn' ||
+    lower === '01' ||
+    digits === '0822242932' ||
+    compactNoParens.includes('ศาตพร')
+  ) {
+    candidates.push('usr_001_sataporn');
+  }
+  if (
+    lower === 'อลีนา' ||
+    lower === 'aleena' ||
+    lower === '05' ||
+    digits === '0917126204' ||
+    compactNoParens.includes('อลีนา')
+  ) {
+    candidates.push('usr_003_aleena');
+  }
+  return Array.from(new Set(candidates));
+}
+
 /**
- * Authenticate directly against Cloud Firestore `users` collection (with automatic REST fallback).
- * Supports bcrypt-hashed passwords (`passwordHash`) and auto-upgrades legacy plaintext entries.
+ * Authenticate directly against Cloud Firestore `users` collection.
+ * Uses targeted single-doc SDK + REST lookups first to minimize read quota usage and guarantee Admin access.
  */
 export async function authenticateWithFirestore(
   identifier: string,
   password: string
 ): Promise<AuthResponse> {
-  if (isFirestoreQuotaLimited()) {
-    throw createAuthError('Firestore free daily quota limit exceeded', 'QUOTA_EXCEEDED');
-  }
-
   const cleanIdentifier = normalizeIdentifierText(identifier);
   const lowerIdentifier = cleanIdentifier.toLowerCase();
-  const compactIdentifier = cleanIdentifier.replace(/\s+/g, '').toLowerCase();
-  const digitsIdentifier = cleanIdentifier.replace(/\D/g, '');
   const cleanPassword = normalizePasswordText(password);
 
+  let matched: User | undefined;
+  let hitQuota = isFirestoreQuotaLimited();
+  let hadAnyDataSource = false;
+
+  // Step 1: Targeted single-doc lookup for known admin/direct IDs (1 read instead of scanning entire collection)
+  const candidateDocIds = getCandidateUserDocIds(cleanIdentifier);
+  for (const cid of candidateDocIds) {
+    if (!hitQuota) {
+      try {
+        const snap = await withTimeout(getDoc(doc(db, 'users', cid)), 7000);
+        hadAnyDataSource = true;
+        if (snap.exists()) {
+          const candidate = snap.data() as User;
+          if (matchesUserIdentifier(candidate, cleanIdentifier)) {
+            matched = candidate;
+            break;
+          }
+        }
+      } catch (err) {
+        if (isQuotaExceededError(err)) {
+          markClientQuotaLimited();
+          hitQuota = true;
+        }
+      }
+    }
+
+    if (!matched) {
+      const restDoc = await fetchDocViaRest<User>('users', cid);
+      if (restDoc) {
+        hadAnyDataSource = true;
+        if (matchesUserIdentifier(restDoc, cleanIdentifier)) {
+          matched = restDoc;
+          break;
+        }
+      }
+    }
+  }
+
+  // Step 2: Targeted indexed query on username / employeeCode (1-2 reads)
+  if (!matched && !hitQuota) {
+    const queryCandidates: Array<{ field: 'username' | 'employeeCode'; value: string }> = [
+      { field: 'username', value: cleanIdentifier },
+    ];
+    if (lowerIdentifier !== cleanIdentifier) {
+      queryCandidates.push({ field: 'username', value: lowerIdentifier });
+    }
+    queryCandidates.push({ field: 'employeeCode', value: cleanIdentifier });
+
+    for (const qSpec of queryCandidates) {
+      try {
+        const qSnap = await withTimeout(
+          getDocs(query(collection(db, 'users'), where(qSpec.field, '==', qSpec.value), limit(2))),
+          7000
+        );
+        if (!qSnap.empty) {
+          hadAnyDataSource = true;
+          qSnap.forEach((d) => {
+            if (!matched) {
+              const candidate = d.data() as User;
+              if (matchesUserIdentifier(candidate, cleanIdentifier)) {
+                matched = candidate;
+              }
+            }
+          });
+          if (matched) break;
+        }
+      } catch (err) {
+        if (isQuotaExceededError(err)) {
+          markClientQuotaLimited();
+          hitQuota = true;
+          break;
+        }
+      }
+    }
+  }
+
+  // Step 3: Full collection fallback (only if targeted lookups didn't resolve)
   let users: User[] = [];
-  let hitQuota = false;
-  try {
-    const snap = await withTimeout(getDocs(collection(db, 'users')), 10000);
-    if (!snap.empty) {
-      snap.forEach((d) => users.push(d.data() as User));
+  if (!matched && !hitQuota) {
+    try {
+      const snap = await withTimeout(getDocs(collection(db, 'users')), 10000);
+      hadAnyDataSource = true;
+      if (!snap.empty) {
+        snap.forEach((d) => users.push(d.data() as User));
+      }
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        markClientQuotaLimited();
+        hitQuota = true;
+      }
     }
-  } catch (err) {
-    if (isQuotaExceededError(err)) {
-      markClientQuotaLimited();
-      hitQuota = true;
-    }
-    // Fall back cleanly to Firestore REST API for legacy browsers / restricted networks
   }
 
-  if (hitQuota) {
-    throw createAuthError('Firestore free daily quota limit exceeded', 'QUOTA_EXCEEDED');
-  }
-
-  if (users.length === 0) {
+  if (!matched && users.length === 0 && !hitQuota) {
     const restUsers = await fetchCollectionViaRest<User>('users');
     if (restUsers && restUsers.length > 0) {
+      hadAnyDataSource = true;
       users = restUsers;
     }
   }
 
-  if (users.length === 0) {
-    // Bootstrap initial admin once if Firestore database is completely empty
-    if (lowerIdentifier === 'admin' && cleanPassword === 'Admin@123456') {
+  if (!matched && users.length > 0) {
+    matched = users.find((u) => matchesUserIdentifier(u, cleanIdentifier));
+  }
+
+  if (!matched) {
+    if (hitQuota) {
+      throw createAuthError('Firestore free daily quota limit exceeded', 'QUOTA_EXCEEDED');
+    }
+    if (!hadAnyDataSource && (lowerIdentifier === 'กริชพิพัฒน์' || lowerIdentifier === 'kritpipat') && cleanPassword === 'Krit@2026') {
+      // Bootstrap initial Super Admin once if Firestore database is completely empty
       const nowIso = new Date().toISOString();
-      const passwordHash = await bcrypt.hash('Admin@123456', 10);
+      const passwordHash = await bcrypt.hash('Krit@2026', 12);
       const adminDoc: User = sanitizeForFirestore({
         id: 'usr_admin',
-        username: 'admin',
+        username: 'kritpipat',
         passwordHash,
-        fullName: 'ผู้ดูแลระบบหลัก (Admin)',
-        role: 'admin',
+        passwordDisabled: false,
+        fullName: 'นายกริชพิพัฒน์ สลับทอง',
+        role: 'ROLE_SUPER_ADMIN',
         departmentId: 'dep_admin_mgmt',
         departmentName: 'บริหาร',
-        position: 'ผู้ดูแลระบบ',
+        position: 'ผู้ดูแลระบบสูงสุด (Super Admin)',
         phoneNumber: '',
         employeeCode: 'ADM-001',
         status: 'active',
+        is_active: true,
+        account_locked: false,
+        login_attempt: 0,
+        password_changed: true,
         createdAt: nowIso,
+        created_at: nowIso,
         updatedAt: nowIso,
+        updated_at: nowIso,
       });
       await withTimeout(setDoc(doc(db, 'users', 'usr_admin'), adminDoc), 7000).catch(() => {});
       return {
         user: stripSensitiveUserFields(adminDoc),
         token: `fb_token_${adminDoc.id}_${Date.now()}`,
-        sessionTimeoutMs: 120 * 60 * 1000,
+        sessionTimeoutMs: 480 * 60 * 1000,
       };
     }
     throw createAuthError('ไม่พบผู้ใช้งาน', 'USER_NOT_FOUND');
   }
 
-  const matched = users.find((u) => {
-    const uName = normalizeIdentifierText(u.username || '').toLowerCase();
-    const empCode = normalizeIdentifierText(u.employeeCode || '').toLowerCase();
-    const fullCompact = normalizeIdentifierText(u.fullName || '').replace(/\s+/g, '').toLowerCase();
-    const phoneDigits = String(u.phoneNumber || '').replace(/\D/g, '');
-    return (
-      uName === lowerIdentifier ||
-      (empCode !== '' && empCode === lowerIdentifier) ||
-      (compactIdentifier !== '' && fullCompact === compactIdentifier) ||
-      (digitsIdentifier.length >= 9 && phoneDigits === digitsIdentifier)
-    );
-  });
+  if (matched.account_locked) {
+    throw createAuthError('บัญชีถูกล็อกชั่วคราวเนื่องจากกรอกรหัสผ่านผิดเกิน 5 ครั้ง กรุณาติดต่อผู้ดูแลระบบเพื่อปลดล็อก', 'ACCOUNT_LOCKED');
+  }
 
-  if (!matched) {
-    throw createAuthError('ไม่พบผู้ใช้งาน', 'USER_NOT_FOUND');
+  if (matched.passwordDisabled) {
+    throw createAuthError('รหัสผ่านของบัญชีนี้ถูกลบ/ปิดใช้งานโดยผู้ดูแลระบบ กรุณาติดต่อ Admin เพื่อตั้งรหัสผ่านใหม่', 'ACCOUNT_DISABLED');
   }
 
   let isPasswordValid = false;
   if (matched.passwordHash && isBcryptHash(matched.passwordHash)) {
     isPasswordValid = await bcrypt.compare(cleanPassword, matched.passwordHash);
-    if (!isPasswordValid && (matched.id === 'usr_admin' || matched.username === 'admin') && cleanPassword === 'Admin@123456') {
-      isPasswordValid = await bcrypt.compare('admin123', matched.passwordHash);
-    }
   } else if (matched.password !== undefined && matched.password !== null) {
     const storedRaw = String(matched.password);
     if (isBcryptHash(storedRaw)) {
       isPasswordValid = await bcrypt.compare(cleanPassword, storedRaw);
-      if (!isPasswordValid && (matched.id === 'usr_admin' || matched.username === 'admin') && cleanPassword === 'Admin@123456') {
-        isPasswordValid = await bcrypt.compare('admin123', storedRaw);
-      }
     } else {
-      const normalizedStored = normalizePasswordText(storedRaw);
-      isPasswordValid =
-        normalizedStored === cleanPassword ||
-        ((matched.id === 'usr_admin' || matched.username === 'admin') && normalizedStored === 'admin123' && cleanPassword === 'Admin@123456');
+      isPasswordValid = normalizePasswordText(storedRaw) === cleanPassword;
     }
   }
 
@@ -439,19 +648,20 @@ export async function authenticateWithFirestore(
     throw createAuthError('รหัสผ่านไม่ถูกต้อง', 'PASSWORD_INVALID');
   }
 
-  if (matched.status === 'inactive') {
+  if (matched.is_active === false || matched.status === 'inactive') {
     throw createAuthError('บัญชีผู้ใช้นี้ถูกระงับการใช้งาน กรุณาติดต่อผู้ดูแลระบบ', 'ACCOUNT_DISABLED');
   }
 
-  // Transparently migrate legacy plaintext user record to bcrypt passwordHash in Firestore
-  if (!matched.passwordHash || !isBcryptHash(matched.passwordHash) || matched.password) {
+  // Transparently migrate legacy/10-round passwordHash to bcrypt 12 rounds in Firestore
+  if (!matched.passwordHash || !/^\$2[aby]\$12\$/.test(matched.passwordHash) || matched.password) {
     try {
-      const upgradedHash = await bcrypt.hash(cleanPassword, 10);
+      const upgradedHash = await bcrypt.hash(cleanPassword, 12);
       const { password: _legacy, ...restUser } = matched;
       const upgradedDoc: User = sanitizeForFirestore({
         ...restUser,
         passwordHash: upgradedHash,
         updatedAt: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
       });
       await withTimeout(setDoc(doc(db, 'users', matched.id), upgradedDoc), 5000);
     } catch {
@@ -462,74 +672,87 @@ export async function authenticateWithFirestore(
   return {
     user: stripSensitiveUserFields(matched),
     token: `fb_token_${matched.id}_${Date.now()}`,
-    sessionTimeoutMs: 120 * 60 * 1000,
+    sessionTimeoutMs: 480 * 60 * 1000,
+    requirePasswordChange: matched.password_changed === false,
   };
 }
 
 /**
- * Verify user session directly against Cloud Firestore
+ * Verify user session directly against Cloud Firestore (single-doc SDK + REST fallback)
  */
 export async function verifyUserWithFirestore(
   userId: string
 ): Promise<{ checked: boolean; valid: boolean; user: User | null }> {
-  if (isFirestoreQuotaLimited()) {
-    return { checked: false, valid: true, user: null };
+  const safeId = String(userId || '').trim();
+  if (!safeId) {
+    return { checked: true, valid: false, user: null };
   }
-  try {
-    const snap = await withTimeout(getDoc(doc(db, 'users', String(userId))), 6000);
-    if (!snap.exists()) {
-      return { checked: true, valid: false, user: null };
-    }
-    const raw = snap.data() as User;
-    if (raw.status === 'inactive') {
-      return { checked: true, valid: false, user: null };
-    }
-    return { checked: true, valid: true, user: stripSensitiveUserFields(raw) };
-  } catch (err) {
-    if (isQuotaExceededError(err)) {
-      markClientQuotaLimited();
-      return { checked: false, valid: true, user: null };
-    }
-    const restUsers = await fetchCollectionViaRest<User>('users');
-    if (restUsers && restUsers.length > 0) {
-      const found = restUsers.find((u) => u.id === userId);
-      if (!found || found.status === 'inactive') {
+
+  if (!isFirestoreQuotaLimited()) {
+    try {
+      const snap = await withTimeout(getDoc(doc(db, 'users', safeId)), 6000);
+      if (!snap.exists()) {
         return { checked: true, valid: false, user: null };
       }
-      return { checked: true, valid: true, user: stripSensitiveUserFields(found) };
+      const raw = snap.data() as User;
+      if (raw.is_active === false || raw.status === 'inactive' || raw.account_locked) {
+        return { checked: true, valid: false, user: null };
+      }
+      return { checked: true, valid: true, user: stripSensitiveUserFields(raw) };
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        markClientQuotaLimited();
+      }
     }
-    return { checked: false, valid: true, user: null };
   }
+
+  try {
+    const restUser = await fetchDocViaRest<User>('users', safeId);
+    if (restUser) {
+      if (restUser.is_active === false || restUser.status === 'inactive' || restUser.account_locked) {
+        return { checked: true, valid: false, user: null };
+      }
+      return { checked: true, valid: true, user: stripSensitiveUserFields(restUser) };
+    }
+  } catch {
+    // ignore REST error and fall back gracefully
+  }
+
+  return { checked: false, valid: true, user: null };
 }
 
 export async function getAuthStatsFromFirestore(): Promise<{ userCount: number; deptCount: number } | null> {
-  if (isFirestoreQuotaLimited()) return null;
-  try {
-    const [usersSnap, deptsSnap] = await Promise.all([
-      withTimeout(getDocs(collection(db, 'users')), 7000),
-      withTimeout(getDocs(collection(db, 'departments')), 7000),
-    ]);
-    return {
-      userCount: usersSnap.size,
-      deptCount: deptsSnap.size,
-    };
-  } catch (err) {
-    if (isQuotaExceededError(err)) {
-      markClientQuotaLimited();
-      return null;
+  // Single-document _meta/sync read avoids scanning 60+ documents on every Login page view
+  if (!isFirestoreQuotaLimited()) {
+    try {
+      const metaSnap = await withTimeout(getDoc(doc(db, '_meta', 'sync')), 6000);
+      if (metaSnap.exists()) {
+        const counts = (metaSnap.data() as any)?.counts || {};
+        return {
+          userCount: Number(counts.users || 0),
+          deptCount: Number(counts.departments || 0),
+        };
+      }
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        markClientQuotaLimited();
+      }
     }
-    const [restUsers, restDepts] = await Promise.all([
-      fetchCollectionViaRest<User>('users'),
-      fetchCollectionViaRest<Department>('departments'),
-    ]);
-    if (restUsers || restDepts) {
+  }
+
+  try {
+    const restMeta = await fetchDocViaRest<{ counts?: { users?: number; departments?: number } }>('_meta', 'sync');
+    if (restMeta?.counts) {
       return {
-        userCount: restUsers?.length || 0,
-        deptCount: restDepts?.length || 0,
+        userCount: Number(restMeta.counts.users || 0),
+        deptCount: Number(restMeta.counts.departments || 0),
       };
     }
-    return null;
+  } catch {
+    // ignore
   }
+
+  return null;
 }
 
 export async function getUsersFromFirestore(): Promise<User[] | null> {
@@ -618,7 +841,10 @@ export async function getAttendanceFromFirestore(params?: {
 
     if (params?.userId) list = list.filter((r) => r.userId === params.userId);
     if (params?.departmentId) list = list.filter((r) => r.departmentId === params.departmentId);
-    if (params?.role && params.role !== 'all') list = list.filter((r) => r.userRole === params.role);
+    if (params?.role && params.role !== 'all') {
+      const targetRole = normalizeRole(params.role);
+      list = list.filter((r) => normalizeRole(r.userRole) === targetRole);
+    }
     if (params?.type && params.type !== 'all') list = list.filter((r) => r.type === params.type);
     if (params?.startDate) list = list.filter((r) => r.date >= params.startDate!);
     if (params?.endDate) list = list.filter((r) => r.date <= params.endDate!);
@@ -707,33 +933,42 @@ export async function saveUserToFirestore(
       userData.password !== undefined ? normalizePasswordText(userData.password) : '';
     let nextPasswordHash = existing?.passwordHash;
     if (suppliedPassword !== '') {
-      nextPasswordHash = await bcrypt.hash(suppliedPassword, 10);
+      nextPasswordHash = await bcrypt.hash(suppliedPassword, 12);
     } else if (!nextPasswordHash) {
+      const defaultFallbackPw =
+        cleanUsername.toLowerCase() === 'kritpipat' || existing?.id === 'usr_admin'
+          ? 'Krit@2026'
+          : '1234';
       const fallbackPlain = existing?.password
         ? normalizePasswordText(existing.password)
-        : cleanUsername === 'admin'
-        ? 'Admin@123456'
-        : '123456';
-      nextPasswordHash = await bcrypt.hash(fallbackPlain, 10);
+        : defaultFallbackPw;
+      nextPasswordHash = await bcrypt.hash(fallbackPlain, 12);
     }
 
     const nowIso = new Date().toISOString();
+    const resolvedPosition = String(userData.position ?? existing?.position ?? 'เจ้าหน้าที่ทั่วไป').trim();
+    const resolvedRole = inferRoleFromPosition(resolvedPosition, userData.role ?? existing?.role);
+    const nextStatus = (userData.status ?? existing?.status ?? 'active') as User['status'];
     const fullDoc: User = sanitizeForFirestore({
       id: userId,
       username: cleanUsername,
       passwordHash: nextPasswordHash,
       fullName: String(userData.fullName ?? existing?.fullName ?? '').trim(),
-      role: (userData.role ?? existing?.role ?? 'employee') as User['role'],
+      role: resolvedRole,
       departmentId: targetDeptId,
       departmentName: matchedDept ? matchedDept.name : userData.departmentName || existing?.departmentName || 'ทั่วไป',
-      position: String(userData.position ?? existing?.position ?? 'เจ้าหน้าที่ทั่วไป').trim(),
+      position: resolvedPosition,
       assignedLocationId: matchedLoc ? matchedLoc.id : '',
       assignedLocationName: matchedLoc ? matchedLoc.name : '',
       phoneNumber: String(userData.phoneNumber ?? existing?.phoneNumber ?? '').trim(),
       employeeCode: String(userData.employeeCode ?? existing?.employeeCode ?? `EMP-${Date.now().toString().slice(-4)}`).trim(),
-      status: (userData.status ?? existing?.status ?? 'active') as User['status'],
+      status: nextStatus,
+      is_active: nextStatus === 'active',
+      password_changed: suppliedPassword !== '' ? true : (existing?.password_changed ?? true),
       createdAt: existing?.createdAt || nowIso,
+      created_at: existing?.created_at || existing?.createdAt || nowIso,
       updatedAt: nowIso,
+      updated_at: nowIso,
     });
 
     await withTimeout(setDoc(doc(db, 'users', userId), fullDoc), 8000);
@@ -779,13 +1014,13 @@ export async function deleteUserFromFirestore(id: string): Promise<void> {
   const path = `users/${id}`;
   try {
     const snap = await withTimeout(getDoc(doc(db, 'users', id)), 6000);
-    if (snap.exists() && snap.data()?.username === 'admin') {
-      throw new Error('ไม่สามารถลบบัญชีผู้ดูแลระบบหลักได้');
+    if (snap.exists() && isSuperAdminRole(snap.data()?.role)) {
+      throw new Error('ไม่สามารถลบบัญชี Super Admin ได้');
     }
     await withTimeout(deleteDoc(doc(db, 'users', id)), 7000);
     await bumpFirestoreSyncMeta();
   } catch (err) {
-    if (err instanceof Error && err.message.includes('ผู้ดูแลระบบหลัก')) {
+    if (err instanceof Error && (err.message.includes('ผู้ดูแลระบบหลัก') || err.message.includes('Super Admin'))) {
       throw err;
     }
     return handleFirestoreError(err, OperationType.DELETE, path);
@@ -802,11 +1037,17 @@ export async function resetUserPasswordInFirestore(id: string, newPassword: stri
     const existingData = snap.data() as User;
     const { password: _legacy, ...restExisting } = existingData;
     const cleanNewPw = normalizePasswordText(newPassword);
-    const passwordHash = await bcrypt.hash(cleanNewPw, 10);
+    const passwordHash = await bcrypt.hash(cleanNewPw, 12);
+    const nowIso = new Date().toISOString();
     const updated = sanitizeForFirestore({
       ...restExisting,
       passwordHash,
-      updatedAt: new Date().toISOString(),
+      passwordDisabled: false,
+      password_changed: true,
+      account_locked: false,
+      login_attempt: 0,
+      updatedAt: nowIso,
+      updated_at: nowIso,
     });
     await withTimeout(setDoc(doc(db, 'users', id), updated), 7000);
     await bumpFirestoreSyncMeta();
@@ -838,63 +1079,82 @@ export async function batchImportUsersToFirestore(
     const touchedUsersMap = new Map<string, User>();
 
     for (const u of incomingUsers) {
-      if (!u.fullName || !u.username) continue;
-      const cleanUname = normalizeIdentifierText(u.username).toLowerCase();
+      if (!u.fullName) continue;
+      const rawUname = u.username ? normalizeIdentifierText(u.username).toLowerCase() : '';
       const existing = existingUsers.find(
         (ex) =>
           (u.id && ex.id === u.id) ||
-          normalizeIdentifierText(ex.username).toLowerCase() === cleanUname
+          (rawUname && normalizeIdentifierText(ex.username).toLowerCase() === rawUname)
       );
+      const cleanUname =
+        rawUname ||
+        existing?.username ||
+        extractFirstName(String(u.fullName));
       const deptId = u.departmentId || existing?.departmentId || 'dep_ems_rescue';
       const dept =
         depts.find((d) => d.id === deptId) ||
         STANDARD_DEPARTMENTS.find((d) => d.id === deptId);
 
       const cleanInputPw = u.password !== undefined ? normalizePasswordText(u.password) : '';
+      const targetPosition = u.position !== undefined ? String(u.position).trim() : (existing?.position || 'เจ้าหน้าที่ทั่วไป');
+      const resolvedRole = inferRoleFromPosition(targetPosition, u.role || existing?.role);
+      const isSuperBatch =
+        resolvedRole === 'ROLE_SUPER_ADMIN' ||
+        existing?.id === 'usr_admin' ||
+        String(u.fullName || '').includes('กริชพิพัฒน์') ||
+        cleanUname.toLowerCase() === 'kritpipat';
+      const defaultBatchPw = isSuperBatch ? 'Krit@2026' : '1234';
 
       if (existing) {
         const { password: _legacy, ...restExisting } = existing;
         const nextHash =
           cleanInputPw !== ''
-            ? await bcrypt.hash(cleanInputPw, 10)
+            ? await bcrypt.hash(cleanInputPw, 12)
             : restExisting.passwordHash ||
-              (existing.password ? await bcrypt.hash(normalizePasswordText(existing.password), 10) : await bcrypt.hash('123456', 10));
+              (existing.password ? await bcrypt.hash(normalizePasswordText(existing.password), 12) : await bcrypt.hash(defaultBatchPw, 12));
         const updatedDoc: User = sanitizeForFirestore({
           ...restExisting,
           passwordHash: nextHash,
           fullName: String(u.fullName).trim(),
-          position: u.position !== undefined ? String(u.position).trim() : existing.position,
+          position: targetPosition,
           phoneNumber: u.phoneNumber !== undefined ? String(u.phoneNumber).trim() : existing.phoneNumber,
           employeeCode: u.employeeCode || existing.employeeCode,
           departmentId: deptId,
           departmentName: dept ? dept.name : u.departmentName || existing.departmentName,
-          role: (u.role || existing.role) as User['role'],
+          role: resolvedRole,
           assignedLocationId: u.assignedLocationId !== undefined ? u.assignedLocationId : existing.assignedLocationId || '',
           assignedLocationName: u.assignedLocationName !== undefined ? u.assignedLocationName : existing.assignedLocationName || '',
           updatedAt: nowIso,
+          updated_at: nowIso,
         });
         await withTimeout(setDoc(doc(db, 'users', existing.id), updatedDoc), 6000);
         touchedUsersMap.set(existing.id, updatedDoc);
         updatedCount++;
       } else {
         const newId = u.id || `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-        const passwordHash = await bcrypt.hash(cleanInputPw || '123456', 10);
+        const passwordHash = await bcrypt.hash(cleanInputPw || defaultBatchPw, 12);
         const newDoc: User = sanitizeForFirestore({
           id: newId,
-          username: cleanUname,
+          username: isSuperBatch && !rawUname ? 'kritpipat' : cleanUname,
           passwordHash,
           fullName: String(u.fullName).trim(),
-          role: (u.role || 'employee') as User['role'],
+          role: resolvedRole,
           departmentId: deptId,
           departmentName: dept ? dept.name : u.departmentName || 'ทั่วไป',
-          position: u.position || 'เจ้าหน้าที่ทั่วไป',
+          position: targetPosition,
           assignedLocationId: u.assignedLocationId || '',
           assignedLocationName: u.assignedLocationName || '',
           phoneNumber: u.phoneNumber || '',
           employeeCode: u.employeeCode || `EMP-${existingUsers.length + importedCount + 1}`,
           status: u.status === 'inactive' ? 'inactive' : 'active',
+          is_active: u.status !== 'inactive',
+          account_locked: false,
+          login_attempt: 0,
+          password_changed: true,
           createdAt: nowIso,
+          created_at: nowIso,
           updatedAt: nowIso,
+          updated_at: nowIso,
         });
         await withTimeout(setDoc(doc(db, 'users', newId), newDoc), 6000);
         existingUsers.push(newDoc);

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { AttendanceRecord, Department } from '../types';
+import { AttendanceRecord, Department, normalizeRole, isVolunteerRole, getRoleLabelThai } from '../types';
 import { api } from '../services/api';
 import { FileSpreadsheet, FileText, Calendar, QrCode } from 'lucide-react';
 import { exportToExcel, exportToCSV, exportToPDF } from '../utils/export';
@@ -26,7 +26,7 @@ export const AdminExportReports: React.FC<AdminExportReportsProps> = ({
   const firstDayOfMonth = getThaiMonthStartStr();
 
   const filteredRecords = records.filter((r) => {
-    if (filterRole !== 'all' && r.userRole !== filterRole) return false;
+    if (filterRole !== 'all' && normalizeRole(r.userRole) !== filterRole) return false;
     if (filterDept !== 'all' && r.departmentId !== filterDept) return false;
 
     if (dateRangeMode === 'today') {
@@ -44,7 +44,7 @@ export const AdminExportReports: React.FC<AdminExportReportsProps> = ({
 
   const checkInsCount = filteredRecords.filter((r) => r.type === 'check_in').length;
   const checkOutsCount = filteredRecords.filter((r) => r.type === 'check_out').length;
-  const volunteersCount = filteredRecords.filter((r) => r.userRole === 'volunteer').length;
+  const volunteersCount = filteredRecords.filter((r) => isVolunteerRole(r.userRole)).length;
 
   const filterSummary = `ช่วง: ${dateRangeMode}, บทบาท: ${filterRole}, แผนก: ${filterDept}`;
 
@@ -150,9 +150,10 @@ export const AdminExportReports: React.FC<AdminExportReportsProps> = ({
               className="w-full text-xs p-2 bg-white rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
             >
               <option value="all">ทั้งหมด (พนักงาน, อาสาสมัคร, Admin)</option>
-              <option value="employee">เฉพาะพนักงาน</option>
-              <option value="volunteer">เฉพาะอาสาสมัคร</option>
-              <option value="admin">เฉพาะผู้ดูแลระบบ</option>
+              <option value="ROLE_EMPLOYEE">เฉพาะพนักงาน</option>
+              <option value="ROLE_VOLUNTEER">เฉพาะอาสาสมัคร</option>
+              <option value="ROLE_ADMIN">เฉพาะผู้ดูแลระบบ (Admin)</option>
+              <option value="ROLE_SUPER_ADMIN">เฉพาะ Super Admin</option>
             </select>
           </div>
 
@@ -267,7 +268,7 @@ export const AdminExportReports: React.FC<AdminExportReportsProps> = ({
                   <td className="py-2 px-3 font-mono text-[11px]">{r.date} {r.time}</td>
                   <td className="py-2 px-3 font-medium text-slate-800">{r.userName}</td>
                   <td className="py-2 px-3 text-slate-600">
-                    {r.userRole === 'volunteer' ? 'อาสาสมัคร' : r.userRole === 'admin' ? 'Admin' : 'พนักงาน'}
+                    {getRoleLabelThai(r.userRole)}
                   </td>
                   <td className="py-2 px-3 text-slate-600">{r.departmentName}</td>
                   <td className="py-2 px-3">

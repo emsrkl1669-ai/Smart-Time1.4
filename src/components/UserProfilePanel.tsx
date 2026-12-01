@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { User, UserDocument } from '../types';
+import { User, UserDocument, getRoleLabelThai } from '../types';
 import { api } from '../services/api';
 import { getThaiDateTime } from '../utils/thaiTime';
 import {
@@ -171,7 +171,7 @@ export const UserProfilePanel: React.FC<UserProfilePanelProps> = ({ user, onUser
               <span className="text-[10px] text-slate-400 block">รหัสบุคลากร / สิทธิ์</span>
               <span className="font-bold text-slate-800 flex items-center gap-1">
                 <Shield className="w-3.5 h-3.5 text-indigo-600" />
-                {user.employeeCode} ({user.role === 'volunteer' ? 'อาสาสมัคร' : user.role === 'admin' ? 'Admin' : 'พนักงาน'})
+                {user.employeeCode} ({getRoleLabelThai(user.role)})
               </span>
             </div>
             <div>
@@ -241,7 +241,7 @@ export const UserProfilePanel: React.FC<UserProfilePanelProps> = ({ user, onUser
                   type="password"
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="รหัสผ่านใหม่ (อย่างน้อย 6 ตัว)"
+                  placeholder="รหัสผ่านใหม่ (อย่างน้อย 4 ตัว)"
                   className="w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
               </div>

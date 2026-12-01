@@ -1,5 +1,16 @@
 import React, { useState } from 'react';
-import { AttendanceRecord, Department, User, WorkLocation } from '../types';
+import {
+  AttendanceRecord,
+  Department,
+  User,
+  WorkLocation,
+  isAdminRole,
+  isSuperAdminRole,
+  isVolunteerRole,
+  isEmployeeRole,
+  normalizeRole,
+  getRoleLabelThai,
+} from '../types';
 import {
   Search,
   Filter,
@@ -198,9 +209,7 @@ export const AdminAttendanceTable: React.FC<AdminAttendanceTableProps> = ({
       (rec.note && rec.note.toLowerCase().includes(searchQuery.toLowerCase()));
 
     // Role & Dept & Type
-    const matchesRole =
-      filterRole === 'all' ||
-      (filterRole === 'employee' ? rec.userRole !== 'volunteer' : rec.userRole === 'volunteer');
+    const matchesRole = filterRole === 'all' || normalizeRole(rec.userRole) === filterRole;
     const matchesDept = filterDept === 'all' || rec.departmentId === filterDept;
     const matchesType = filterType === 'all' || rec.type === filterType;
 
@@ -427,8 +436,8 @@ export const AdminAttendanceTable: React.FC<AdminAttendanceTableProps> = ({
   const totalCount = records.length;
   const checkInCount = records.filter((r) => r.type === 'check_in').length;
   const checkOutCount = records.filter((r) => r.type === 'check_out').length;
-  const volCount = records.filter((r) => r.userRole === 'volunteer').length;
-  const staffCount = records.filter((r) => r.userRole !== 'volunteer').length;
+  const volCount = records.filter((r) => isVolunteerRole(r.userRole)).length;
+  const staffCount = records.filter((r) => isEmployeeRole(r.userRole)).length;
   const inGeofenceCount = records.filter((r) => r.isWithinGeofence).length;
 
   return (
@@ -614,27 +623,27 @@ export const AdminAttendanceTable: React.FC<AdminAttendanceTableProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setFilterRole('employee')}
+              onClick={() => setFilterRole('ROLE_EMPLOYEE')}
               className={`px-2.5 py-1 rounded-lg text-xs font-bold transition cursor-pointer flex items-center gap-1.5 ${
-                filterRole === 'employee'
+                filterRole === 'ROLE_EMPLOYEE'
                   ? 'bg-indigo-600 text-white shadow-2xs'
                   : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200/60'
               }`}
             >
               <span>💼 พนักงาน (Staff)</span>
-              <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${filterRole === 'employee' ? 'bg-indigo-700 text-white' : 'bg-indigo-100 text-indigo-800'}`}>{staffCount}</span>
+              <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${filterRole === 'ROLE_EMPLOYEE' ? 'bg-indigo-700 text-white' : 'bg-indigo-100 text-indigo-800'}`}>{staffCount}</span>
             </button>
             <button
               type="button"
-              onClick={() => setFilterRole('volunteer')}
+              onClick={() => setFilterRole('ROLE_VOLUNTEER')}
               className={`px-2.5 py-1 rounded-lg text-xs font-bold transition cursor-pointer flex items-center gap-1.5 ${
-                filterRole === 'volunteer'
+                filterRole === 'ROLE_VOLUNTEER'
                   ? 'bg-amber-600 text-white shadow-2xs'
                   : 'bg-amber-50 text-amber-700 hover:bg-amber-100 border border-amber-200/60'
               }`}
             >
               <span>🤝 อาสาสมัคร (Volunteers)</span>
-              <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${filterRole === 'volunteer' ? 'bg-amber-700 text-white' : 'bg-amber-100 text-amber-800'}`}>{volCount}</span>
+              <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${filterRole === 'ROLE_VOLUNTEER' ? 'bg-amber-700 text-white' : 'bg-amber-100 text-amber-800'}`}>{volCount}</span>
             </button>
           </div>
         </div>
@@ -733,9 +742,10 @@ export const AdminAttendanceTable: React.FC<AdminAttendanceTableProps> = ({
           className="px-3 py-2 text-xs bg-slate-50 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500 text-slate-700"
         >
           <option value="all">ทุกสิทธิ์ (พนักงาน/อาสาสมัคร/Admin)</option>
-          <option value="employee">💼 พนักงาน</option>
-          <option value="volunteer">🤝 อาสาสมัคร</option>
-          <option value="admin">👑 ผู้ดูแลระบบ</option>
+          <option value="ROLE_EMPLOYEE">💼 พนักงาน</option>
+          <option value="ROLE_VOLUNTEER">🤝 อาสาสมัคร</option>
+          <option value="ROLE_ADMIN">👑 ผู้ดูแลระบบ (Admin)</option>
+          <option value="ROLE_SUPER_ADMIN">🛡️ Super Admin</option>
         </select>
 
         <select
@@ -818,7 +828,9 @@ export const AdminAttendanceTable: React.FC<AdminAttendanceTableProps> = ({
             ) : (
               filteredRecords.map((r) => {
                 const isCheckIn = r.type === 'check_in';
-                const isVol = r.userRole === 'volunteer';
+                const isVol = isVolunteerRole(r.userRole);
+                const isSuper = isSuperAdminRole(r.userRole);
+                const isAdm = isAdminRole(r.userRole);
                 return (
                   <tr key={r.id} className="hover:bg-slate-50/80 transition">
                     {/* Photo */}
@@ -849,12 +861,14 @@ export const AdminAttendanceTable: React.FC<AdminAttendanceTableProps> = ({
                         className={`text-[10px] px-1.5 py-0.2 rounded font-medium ${
                           isVol
                             ? 'bg-emerald-100 text-emerald-800'
-                            : r.userRole === 'admin'
+                            : isSuper
+                            ? 'bg-purple-100 text-purple-800'
+                            : isAdm
                             ? 'bg-amber-100 text-amber-800'
                             : 'bg-indigo-100 text-indigo-800'
                         }`}
                       >
-                        {isVol ? '🤝 อาสาสมัคร' : r.userRole === 'admin' ? '👑 ผู้ดูแล' : '💼 พนักงาน'}
+                        {isVol ? '🤝 อาสาสมัคร' : isSuper ? '🛡️ Super Admin' : isAdm ? '👑 ผู้ดูแล' : '💼 พนักงาน'}
                       </span>
                     </td>
 
@@ -1192,7 +1206,7 @@ export const AdminAttendanceTable: React.FC<AdminAttendanceTableProps> = ({
                   <option value="" disabled>-- เลือกรายชื่อพนักงาน / อาสาสมัคร ({users.length} ท่าน) --</option>
                   <optgroup label="💼 เจ้าหน้าที่ / พนักงาน (Staff)">
                     {users
-                      .filter((u) => u.role !== 'volunteer')
+                      .filter((u) => !isVolunteerRole(u.role))
                       .map((u) => (
                         <option key={u.id} value={u.id}>
                           {u.employeeCode ? `[${u.employeeCode}] ` : ''}{u.fullName} ({u.departmentName || 'พนักงาน'})
@@ -1201,7 +1215,7 @@ export const AdminAttendanceTable: React.FC<AdminAttendanceTableProps> = ({
                   </optgroup>
                   <optgroup label="🤝 อาสาสมัครกู้ชีพ-กู้ภัย (Rescue Volunteers)">
                     {users
-                      .filter((u) => u.role === 'volunteer')
+                      .filter((u) => isVolunteerRole(u.role))
                       .map((u) => (
                         <option key={u.id} value={u.id}>
                           {u.employeeCode ? `[${u.employeeCode}] ` : ''}{u.fullName} (อาสาสมัครกู้ชีพ-กู้ภัย)
@@ -1425,7 +1439,7 @@ export const AdminAttendanceTable: React.FC<AdminAttendanceTableProps> = ({
                   >
                     {users.map((u) => (
                       <option key={u.id} value={u.id}>
-                        {u.fullName} ({u.role === 'volunteer' ? 'อาสา' : u.role === 'admin' ? 'Admin' : 'พนักงาน'})
+                        {u.fullName} ({getRoleLabelThai(u.role)})
                       </option>
                     ))}
                   </select>

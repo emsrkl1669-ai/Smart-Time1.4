@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { User, Department, AttendanceRecord, SystemSettings } from '../types';
+import { User, Department, AttendanceRecord, SystemSettings, isAdminRole, isEmployeeRole, isVolunteerRole } from '../types';
 import { getThaiDateOffsetStr, getThaiDateTime } from '../utils/thaiTime';
 import {
   Users,
@@ -47,10 +47,10 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
   const todayRecords = useMemo(() => records.filter((r) => r.date === todayStr), [records, todayStr]);
 
   const metrics = useMemo(() => {
-    const activeNonAdmin = users.filter((u) => u.status === 'active' && u.role !== 'admin');
+    const activeNonAdmin = users.filter((u) => u.status === 'active' && !isAdminRole(u.role));
     const activeAll = users.filter((u) => u.status === 'active');
-    const employeesCount = users.filter((u) => u.role === 'employee' && u.status === 'active').length;
-    const volunteersCount = users.filter((u) => u.role === 'volunteer' && u.status === 'active').length;
+    const employeesCount = users.filter((u) => isEmployeeRole(u.role) && u.status === 'active').length;
+    const volunteersCount = users.filter((u) => isVolunteerRole(u.role) && u.status === 'active').length;
 
     const todayCheckIns = todayRecords.filter((r) => r.type === 'check_in');
     const todayCheckOuts = todayRecords.filter((r) => r.type === 'check_out');
@@ -76,8 +76,8 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
     const absentUsersCount = nowHm >= standardCheckOut ? notCheckedInYetUsers.length : notCheckedInYetUsers.length;
 
     // Volunteer missions (either volunteer attendance today OR total volunteer mission entries)
-    const volunteerMissionsTotal = records.filter((r) => r.userRole === 'volunteer').length;
-    const volunteerMissionsToday = todayRecords.filter((r) => r.userRole === 'volunteer').length;
+    const volunteerMissionsTotal = records.filter((r) => isVolunteerRole(r.userRole)).length;
+    const volunteerMissionsToday = todayRecords.filter((r) => isVolunteerRole(r.userRole)).length;
 
     return {
       totalActive: activeAll.length,
@@ -120,8 +120,8 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
       for (let offset = 6; offset >= 0; offset--) {
         const dStr = getThaiDateOffsetStr(offset);
         const dayRecs = records.filter((r) => r.date === dStr && r.type === 'check_in');
-        const emp = dayRecs.filter((r) => r.userRole === 'employee').length;
-        const vol = dayRecs.filter((r) => r.userRole === 'volunteer').length;
+        const emp = dayRecs.filter((r) => isEmployeeRole(r.userRole)).length;
+        const vol = dayRecs.filter((r) => isVolunteerRole(r.userRole)).length;
         const late = dayRecs.filter((r) => (r.time || '').slice(0, 5) > standardCheckIn).length;
         items.push({
           key: dStr,
@@ -147,8 +147,8 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
         items.push({
           key: ym,
           label: `${thaiMonths[m - 1]} ${String(y + 543).slice(-2)}`,
-          employee: mRecs.filter((r) => r.userRole === 'employee').length,
-          volunteer: mRecs.filter((r) => r.userRole === 'volunteer').length,
+          employee: mRecs.filter((r) => isEmployeeRole(r.userRole)).length,
+          volunteer: mRecs.filter((r) => isVolunteerRole(r.userRole)).length,
           late: mRecs.filter((r) => (r.time || '').slice(0, 5) > standardCheckIn).length,
         });
       }
@@ -164,8 +164,8 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
       items.push({
         key: yStr,
         label: `พ.ศ. ${y + 543}`,
-        employee: yRecs.filter((r) => r.userRole === 'employee').length,
-        volunteer: yRecs.filter((r) => r.userRole === 'volunteer').length,
+        employee: yRecs.filter((r) => isEmployeeRole(r.userRole)).length,
+        volunteer: yRecs.filter((r) => isVolunteerRole(r.userRole)).length,
         late: yRecs.filter((r) => (r.time || '').slice(0, 5) > standardCheckIn).length,
       });
     }

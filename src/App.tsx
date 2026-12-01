@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { User, Department, AttendanceRecord, SystemSettings, WorkLocation } from './types';
+import { User, Department, AttendanceRecord, SystemSettings, WorkLocation, isAdminRole, isVolunteerRole } from './types';
 import { api, getOfflineQueue, isOnline, subscribeToLocalMutations } from './services/api';
 import { testFirestoreConnection, subscribeToFirestoreRealtimeSync } from './services/firebase';
 import { useAuth } from './context/AuthContext';
@@ -46,6 +46,9 @@ import {
   UserCheck,
   FileSearch,
   UserCog,
+  KeyRound,
+  Lock,
+  AlertCircle,
 } from 'lucide-react';
 
 export default function App() {
@@ -73,6 +76,10 @@ export default function App() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [syncToast, setSyncToast] = useState<string | null>(null);
   const [currentTime, setCurrentTime] = useState<Date>(new Date());
+  const [initialPasswordInput, setInitialPasswordInput] = useState('');
+  const [initialPasswordConfirm, setInitialPasswordConfirm] = useState('');
+  const [initialPasswordError, setInitialPasswordError] = useState<string | null>(null);
+  const [isChangingInitialPassword, setIsChangingInitialPassword] = useState(false);
   const lastKnownDbVersion = useRef<number>(0);
   const currentUserRef = useRef<User | null>(null);
   currentUserRef.current = currentUser;
@@ -86,7 +93,7 @@ export default function App() {
         api.getUsers(),
         api.getDepartments(),
         api.getLocations(),
-        api.getAttendance(activeUser.role === 'admin' ? undefined : { userId: activeUser.id }),
+        api.getAttendance(isAdminRole(activeUser.role) ? undefined : { userId: activeUser.id }),
         api.getSettings(),
       ]);
       setUsers(u);
@@ -110,6 +117,8 @@ export default function App() {
           fresh.assignedLocationId !== activeUser.assignedLocationId ||
           fresh.phoneNumber !== activeUser.phoneNumber ||
           fresh.position !== activeUser.position ||
+          fresh.password_changed !== activeUser.password_changed ||
+          fresh.account_locked !== activeUser.account_locked ||
           (fresh.documents?.length || 0) !== (activeUser.documents?.length || 0)
         ) {
           updateUser(fresh);
@@ -292,7 +301,7 @@ export default function App() {
   };
 
   const handleLoginSuccess = (user: User) => {
-    if (user.role === 'admin') {
+    if (isAdminRole(user.role)) {
       setAdminTab('overview');
     } else {
       setAdminTab('checkin');
@@ -322,8 +331,38 @@ export default function App() {
     return <LoginModal onLoginSuccess={handleLoginSuccess} />;
   }
 
-  const isAdmin = currentUser.role === 'admin';
+  const isAdmin = isAdminRole(currentUser.role);
+  const mustChangeInitialPassword = currentUser.password_changed === false;
   const userAttendanceRecords = attendance.filter((r) => r.userId === currentUser.id);
+
+  const handleInitialPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setInitialPasswordError(null);
+    const pw = initialPasswordInput.trim();
+    const confirm = initialPasswordConfirm.trim();
+    if (pw.length < 4) {
+      setInitialPasswordError('รหัสผ่านใหม่ต้องมีอย่างน้อย 4 ตัวอักษร');
+      return;
+    }
+    if (pw !== confirm) {
+      setInitialPasswordError('ยืนยันรหัสผ่านใหม่ไม่ตรงกัน');
+      return;
+    }
+    setIsChangingInitialPassword(true);
+    try {
+      const updated = await api.changeInitialPassword(pw);
+      updateUser(updated);
+      setInitialPasswordInput('');
+      setInitialPasswordConfirm('');
+      setSyncToast('ตั้งรหัสผ่านส่วนตัวเรียบร้อยแล้ว สามารถใช้งานระบบได้ทันที');
+      setTimeout(() => setSyncToast(null), 4000);
+      loadAllData();
+    } catch (err: any) {
+      setInitialPasswordError(err?.message || 'ไม่สามารถเปลี่ยนรหัสผ่านได้');
+    } finally {
+      setIsChangingInitialPassword(false);
+    }
+  };
 
   // Thai Real-Time calculation for mockup status bars
   const thaiTime = getThaiDateTime(currentTime);
@@ -555,6 +594,7 @@ export default function App() {
 
           {adminTab === 'users' && (
             <AdminUserManagement
+              currentUser={currentUser}
               users={users}
               departments={departments}
               locations={locations}
@@ -607,7 +647,7 @@ export default function App() {
             >
               <Clock className="w-4 h-4" />
               <span>
-                {currentUser.role === 'volunteer'
+                {isVolunteerRole(currentUser.role)
                   ? 'ลงเวลา & บันทึกภารกิจอาสา'
                   : 'ลงเวลาเข้า-ออกงาน'}
               </span>
@@ -766,6 +806,87 @@ export default function App() {
           onRefreshData={handleManualRefresh}
           attendanceRecords={attendance}
         />
+      )}
+
+      {/* Forced First-Login Password Change Modal */}
+      {mustChangeInitialPassword && (
+        <div className="fixed inset-0 z-[70] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-5 sm:p-6 shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 bg-amber-100 text-amber-700 rounded-2xl shrink-0">
+                <KeyRound className="w-6 h-6" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-slate-900">กรุณาตั้งรหัสผ่านใหม่สำหรับการใช้งานครั้งแรก</h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  บัญชี <b>@{currentUser.username}</b> ({currentUser.fullName}) กำลังใช้รหัสผ่านเริ่มต้น กรุณาเปลี่ยนเป็นรหัสผ่านส่วนตัวเพื่อความปลอดภัยก่อนเข้าใช้งานระบบ
+                </p>
+              </div>
+            </div>
+
+            {initialPasswordError && (
+              <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 text-xs rounded-xl flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{initialPasswordError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleInitialPasswordSubmit} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  รหัสผ่านใหม่ (อย่างน้อย 4 ตัวอักษร) *
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="password"
+                    required
+                    minLength={4}
+                    value={initialPasswordInput}
+                    onChange={(e) => setInitialPasswordInput(e.target.value)}
+                    placeholder="กำหนดรหัสผ่านใหม่ของคุณ"
+                    className="w-full pl-9 pr-3 py-2.5 text-xs sm:text-sm bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  ยืนยันรหัสผ่านใหม่อีกครั้ง *
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="password"
+                    required
+                    minLength={4}
+                    value={initialPasswordConfirm}
+                    onChange={(e) => setInitialPasswordConfirm(e.target.value)}
+                    placeholder="กรอกรหัสผ่านใหม่อีกครั้ง"
+                    className="w-full pl-9 pr-3 py-2.5 text-xs sm:text-sm bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="px-3.5 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl transition cursor-pointer"
+                >
+                  ออกจากระบบ
+                </button>
+                <button
+                  type="submit"
+                  disabled={isChangingInitialPassword}
+                  className="px-5 py-2.5 text-xs sm:text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-sm transition disabled:opacity-50 cursor-pointer"
+                >
+                  {isChangingInitialPassword ? 'กำลังบันทึก...' : 'บันทึกรหัสผ่านใหม่'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
     </div>
   );

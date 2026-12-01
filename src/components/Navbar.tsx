@@ -1,5 +1,5 @@
 import React from 'react';
-import { User } from '../types';
+import { User, isAdminRole, isSuperAdminRole, isVolunteerRole, getRoleLabelThai } from '../types';
 import {
   ShieldCheck,
   Building2,
@@ -52,8 +52,9 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenShareModal,
   onOpenDatabaseModal,
 }) => {
-  const isAdmin = currentUser.role === 'admin';
-  const isVolunteer = currentUser.role === 'volunteer';
+  const isAdmin = isAdminRole(currentUser.role);
+  const isSuperAdmin = isSuperAdminRole(currentUser.role);
+  const isVolunteer = isVolunteerRole(currentUser.role);
 
   return (
     <header className="sticky top-0 z-40 w-full bg-white/95 backdrop-blur-md border-b border-slate-200 pt-safe">
@@ -228,13 +229,15 @@ export const Navbar: React.FC<NavbarProps> = ({
 
             <span
               className={`p-1.5 rounded-xl text-white shrink-0 ${
-                isAdmin
+                isSuperAdmin
+                  ? 'bg-purple-600'
+                  : isAdmin
                   ? 'bg-amber-500'
                   : isVolunteer
                   ? 'bg-emerald-600'
                   : 'bg-indigo-600'
               }`}
-              title={isAdmin ? 'ผู้ดูแลระบบ' : isVolunteer ? 'อาสาสมัคร' : 'พนักงาน'}
+              title={getRoleLabelThai(currentUser.role)}
             >
               {isAdmin && <ShieldCheck className="w-3.5 h-3.5 sm:w-4 sm:h-4" />}
               {isVolunteer && <HeartHandshake className="w-3.5 h-3.5 sm:w-4 sm:h-4" />}
