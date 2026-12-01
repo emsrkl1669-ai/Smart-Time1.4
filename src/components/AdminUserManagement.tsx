@@ -323,11 +323,28 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
           .replace(/\([^)]*\)/g, '')
           .trim();
         const firstName = (strippedName.split(/\s+/)[0] || strippedName || `user${num || 1}`).trim();
+        const thaiToEnMap: Record<string, string> = {
+          'ก': 'k', 'ข': 'kh', 'ฃ': 'kh', 'ค': 'kh', 'ฅ': 'kh', 'ฆ': 'kh', 'ง': 'ng',
+          'จ': 'j', 'ฉ': 'ch', 'ช': 'ch', 'ซ': 's', 'ฌ': 'ch', 'ญ': 'y', 'ฎ': 'd',
+          'ฏ': 't', 'ฐ': 'th', 'ฑ': 'th', 'ฒ': 'th', 'ณ': 'n', 'ด': 'd', 'ต': 't',
+          'ถ': 'th', 'ท': 'th', 'ธ': 'th', 'น': 'n', 'บ': 'b', 'ป': 'p', 'ผ': 'ph',
+          'ฝ': 'f', 'พ': 'ph', 'ฟ': 'f', 'ภ': 'ph', 'ม': 'm', 'ย': 'y', 'ร': 'r',
+          'ล': 'l', 'ว': 'w', 'ศ': 's', 'ษ': 's', 'ส': 's', 'ห': 'h', 'ฬ': 'l',
+          'อ': 'o', 'ฮ': 'h',
+          'ะ': 'a', 'า': 'a', 'ิ': 'i', 'ี': 'i', 'ึ': 'ue', 'ื': 'ue', 'ุ': 'u', 'ู': 'u',
+          'เ': 'e', 'แ': 'ae', 'โ': 'o', 'ไ': 'ai', 'ใ': 'ai', 'ำ': 'am', 'ั': 'a',
+        };
+        const enSlug =
+          Array.from(String(firstName))
+            .map((ch: string) => (/[a-zA-Z0-9]/.test(ch) ? ch.toLowerCase() : thaiToEnMap[ch] ?? ''))
+            .join('')
+            .replace(/[^a-z0-9]/g, '')
+            .slice(0, 12) || `user${num || 1}`;
 
         let role: Role = 'ROLE_EMPLOYEE';
-        let username = firstName;
+        let username = enSlug;
         let employeeCode = code;
-        let defaultPassword = '1234';
+        let defaultPassword = '123456';
 
         if (num === 2 || fullName.includes('กริชพิพัฒน์')) {
           role = 'ROLE_SUPER_ADMIN';
@@ -336,17 +353,22 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
           defaultPassword = 'Krit@2026';
         } else if (fullName.includes('ศาตพร')) {
           role = 'ROLE_ADMIN';
+          username = 'sataporn';
           employeeCode = code || '01';
         } else if (fullName.includes('อลีนา')) {
           role = 'ROLE_ADMIN';
+          username = 'aleena';
           employeeCode = code || '05';
         } else if (hasVolunteerPositionPrefix(position) || num >= 24) {
           role = 'ROLE_VOLUNTEER';
           const matchCallsign = position.match(/\d{3}/);
           const callsign = matchCallsign ? matchCallsign[0] : num;
+          username = `vol${callsign}`;
           employeeCode = `VOL-${callsign}`;
         } else {
           role = 'ROLE_EMPLOYEE';
+          const matchCallsign = position.match(/\d{3}/);
+          username = matchCallsign ? `${enSlug}${matchCallsign[0]}` : enSlug;
           employeeCode = code || `EMP-${String(num || 1).padStart(3, '0')}`;
         }
 
@@ -1840,7 +1862,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                   required
                   value={resetPasswordInput}
                   onChange={(e) => setResetPasswordInput(e.target.value)}
-                  placeholder="เช่น 1234 หรือรหัสผ่านใหม่"
+                  placeholder="เช่น 123456 หรือรหัสผ่านใหม่"
                   className="w-full text-xs sm:text-sm p-2.5 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                 />
                 <p className="text-[10px] text-slate-500 mt-1">

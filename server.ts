@@ -1584,17 +1584,30 @@ function loadDatabase(): DatabaseData {
     const nowMigrationIso = new Date().toISOString();
     let passwordMigrated = false;
     const prevSchemaVersion = loadedData.authSchemaVersion ?? 0;
-    const isPreV3Upgrade = prevSchemaVersion < 3;
-    const isAuthV4Upgrade = prevSchemaVersion < 4;
-    let lazy1234SeedHash = isPreV3Upgrade ? hashPasswordSync('1234') : '';
-    const get1234SeedHash = () => {
-      if (!lazy1234SeedHash) lazy1234SeedHash = hashPasswordSync('1234');
-      return lazy1234SeedHash;
+    const isAuthV5Upgrade = prevSchemaVersion < 5;
+    let lazy123456SeedHash = isAuthV5Upgrade ? hashPasswordSync('123456') : '';
+    const get123456SeedHash = () => {
+      if (!lazy123456SeedHash) lazy123456SeedHash = hashPasswordSync('123456');
+      return lazy123456SeedHash;
     };
-    const superAdminV4Hash = isAuthV4Upgrade ? hashPasswordSync('Krit@2026') : '';
-    const assignedUsernamesV4 = new Set<string>(['kritpipat']);
-    if (isPreV3Upgrade) {
-      pendingV3ResaltSeedHash = lazy1234SeedHash;
+    const assignedUsernamesV5 = new Set<string>(['kritpipat']);
+    const baselineUsernameById = new Map<string, string>();
+    if (isAuthV5Upgrade) {
+      pendingV3ResaltSeedHash = lazy123456SeedHash;
+      try {
+        if (fs.existsSync(BASELINE_FILE)) {
+          const bJson = JSON.parse(fs.readFileSync(BASELINE_FILE, 'utf-8'));
+          if (bJson && Array.isArray(bJson.users)) {
+            for (const bu of bJson.users) {
+              const buId = String(bu?.id || '').trim();
+              const buUname = String(bu?.username || '').trim().toLowerCase();
+              if (buId && buId !== 'usr_admin' && /^[a-z0-9._-]+$/.test(buUname)) {
+                baselineUsernameById.set(buId, buUname);
+              }
+            }
+          }
+        }
+      } catch {}
     }
 
     loadedUsers = loadedUsers.map((u) => {
@@ -1605,13 +1618,13 @@ function loadDatabase(): DatabaseData {
         next.username?.toLowerCase() === 'kritpipat' ||
         next.username === 'กริชพิพัฒน์';
 
-      if (!isAuthV4Upgrade && (!next.passwordHash || !isBcryptHash(next.passwordHash))) {
+      if (!isAuthV5Upgrade && (!next.passwordHash || !isBcryptHash(next.passwordHash))) {
         const rawPlain =
           next.password !== undefined && next.password !== null && normalizePasswordText(next.password) !== ''
             ? normalizePasswordText(next.password)
             : isSuperAdminAccount
               ? 'Krit@2026'
-              : '1234';
+              : '123456';
         next.passwordHash = isBcryptHash(rawPlain) ? rawPlain : hashPasswordSync(rawPlain);
         passwordMigrated = true;
       }
@@ -1620,7 +1633,7 @@ function loadDatabase(): DatabaseData {
         passwordMigrated = true;
       }
 
-      if (isAuthV4Upgrade) {
+      if (isAuthV5Upgrade) {
         if (isSuperAdminAccount) {
           next.fullName = 'นายกริชพิพัฒน์ สลับทอง';
           next.username = 'kritpipat';
@@ -1628,7 +1641,9 @@ function loadDatabase(): DatabaseData {
           next.departmentId = next.departmentId || 'dep_admin_mgmt';
           next.departmentName = next.departmentName || 'บริหาร';
           next.position = next.position || 'ผู้ดูแลระบบสูงสุด (Super Admin)';
-          next.passwordHash = superAdminV4Hash;
+          if (prevSchemaVersion < 4 || !next.passwordHash || !isBcrypt12Hash(next.passwordHash)) {
+            next.passwordHash = hashPasswordSync('Krit@2026');
+          }
           next.passwordDisabled = false;
           next.status = 'active';
           next.is_active = true;
@@ -1649,30 +1664,35 @@ function loadDatabase(): DatabaseData {
             next.role = inferRoleFromPosition(next.position, next.role);
           }
 
-          if (isPreV3Upgrade) {
-            next.username = extractFirstName(next.fullName, assignedUsernamesV4);
-            next.passwordHash = get1234SeedHash();
-            next.passwordDisabled = false;
-            next.status = 'active';
-            next.is_active = true;
-            next.account_locked = false;
-            next.login_attempt = 0;
-            next.password_changed = true;
-            next.refresh_token = null;
-            next.updatedAt = nowMigrationIso;
-            next.updated_at = nowMigrationIso;
-          } else {
-            const existingUname = normalizeIdentifierText(next.username);
-            if (!existingUname || assignedUsernamesV4.has(existingUname.toLowerCase())) {
-              next.username = extractFirstName(next.fullName, assignedUsernamesV4);
-            } else {
-              assignedUsernamesV4.add(existingUname.toLowerCase());
-              next.username = existingUname;
-            }
-            if (!next.passwordHash || !isBcrypt12Hash(next.passwordHash)) {
-              next.passwordHash = get1234SeedHash();
-            }
+          let candidateEnUsername = baselineUsernameById.get(next.id) || '';
+          if (!candidateEnUsername && /^usr_\d+_([a-z0-9._-]+)$/i.test(next.id)) {
+            candidateEnUsername = next.id.replace(/^usr_\d+_/i, '').toLowerCase();
           }
+          if (
+            !candidateEnUsername &&
+            next.username &&
+            /^[a-z0-9._-]+$/i.test(next.username.trim()) &&
+            !assignedUsernamesV5.has(next.username.trim().toLowerCase())
+          ) {
+            candidateEnUsername = next.username.trim().toLowerCase();
+          }
+          if (candidateEnUsername && !assignedUsernamesV5.has(candidateEnUsername)) {
+            assignedUsernamesV5.add(candidateEnUsername);
+            next.username = candidateEnUsername;
+          } else {
+            next.username = generateAsciiUsername(next.fullName, next.position, next.employeeCode, assignedUsernamesV5);
+          }
+
+          next.passwordHash = get123456SeedHash();
+          next.passwordDisabled = false;
+          next.status = 'active';
+          next.is_active = true;
+          next.account_locked = false;
+          next.login_attempt = 0;
+          next.password_changed = true;
+          next.refresh_token = null;
+          next.updatedAt = nowMigrationIso;
+          next.updated_at = nowMigrationIso;
         }
       } else {
         next.role = inferRoleFromPosition(next.position, next.role);
@@ -1764,15 +1784,15 @@ function loadDatabase(): DatabaseData {
       settings: loadedSettings,
       lineLogs: loadedData.lineLogs || [],
       deletedIds: tombstones,
-      authSchemaVersion: 4,
+      authSchemaVersion: 5,
       lastSavedAt: loadedData.lastSavedAt,
     };
 
-    if (!isPrimary || isAuthV4Upgrade || replayedCount > 0 || restoredCount > 0 || filteredDemo || schemaUpgraded || passwordMigrated) {
+    if (!isPrimary || isAuthV5Upgrade || replayedCount > 0 || restoredCount > 0 || filteredDemo || schemaUpgraded || passwordMigrated) {
       saveDatabase(cleanData);
-      if (isAuthV4Upgrade) {
+      if (isAuthV5Upgrade) {
         needsFirestoreAuthSync = true;
-        console.log('🔐 Upgraded database to Smart-Time Pro RBAC v4 (Super Admin: kritpipat / Krit@2026; staff usernames = first name, password = 1234 with bcrypt-12).');
+        console.log('🔐 Upgraded database to Smart-Time Pro RBAC v5 (all usernames = English, user password = 123456 with bcrypt-12; Super Admin = kritpipat / Krit@2026).');
       }
     }
     return cleanData;
@@ -1788,7 +1808,7 @@ function loadDatabase(): DatabaseData {
       if (bContent && Array.isArray(bContent.users) && bContent.users.length > 0) {
         const nowIso = new Date().toISOString();
         const superAdminSeedHash = hashPasswordSync('Krit@2026');
-        const fallbackSeedHash = hashPasswordSync('1234');
+        const fallbackSeedHash = hashPasswordSync('123456');
         const takenNames = new Set<string>(['kritpipat']);
         pendingV3ResaltSeedHash = fallbackSeedHash;
         fallbackUsers = bContent.users.map((u: User) => {
@@ -1813,7 +1833,13 @@ function loadDatabase(): DatabaseData {
             } else {
               next.role = inferRoleFromPosition(next.position, next.role);
             }
-            next.username = extractFirstName(next.fullName, takenNames);
+            const rawAscii = String(next.username || '').trim().toLowerCase();
+            if (rawAscii && /^[a-z0-9._-]+$/.test(rawAscii) && !takenNames.has(rawAscii)) {
+              takenNames.add(rawAscii);
+              next.username = rawAscii;
+            } else {
+              next.username = generateAsciiUsername(next.fullName, next.position, next.employeeCode, takenNames);
+            }
             next.passwordHash = fallbackSeedHash;
           }
           delete next.password;
@@ -1845,7 +1871,7 @@ function loadDatabase(): DatabaseData {
     settings: defaultSettings,
     lineLogs: [],
     deletedIds: normalizeTombstones(),
-    authSchemaVersion: 4,
+    authSchemaVersion: 5,
   };
 
   saveDatabase(initialData);
@@ -1962,7 +1988,7 @@ async function startServer() {
   if (firestoreDb) {
     try {
       if (needsFirestoreAuthSync && !isFirestoreQuotaActive()) {
-        console.log('☁️ Pushing Smart-Time Pro RBAC v4 user schemas to Cloud Firestore...');
+        console.log('☁️ Pushing Smart-Time Pro RBAC v5 user schemas to Cloud Firestore...');
         const syncPromise = syncAllToFirestore(db)
           .then(() => {
             persistLastHandledCloudVersion(dbVersion);
@@ -1981,8 +2007,8 @@ async function startServer() {
             try {
               let updatedSalts = 0;
               for (const u of db.users) {
-                if (u.passwordHash === seedRef) {
-                  u.passwordHash = await hashPassword('1234');
+                if (u.passwordHash === seedRef && u.id !== 'usr_admin') {
+                  u.passwordHash = await hashPassword('123456');
                   updatedSalts++;
                   await new Promise((r) => setTimeout(r, 15));
                 }
@@ -3820,7 +3846,7 @@ async function startServer() {
     res.status(201).json({ message: 'เพิ่มผู้ใช้งานสำเร็จ', user: stripSensitiveUser(newUser) });
   });
 
-  // Batch import/sync users with Auto Create User (username defaults to first name + default password 1234)
+  // Batch import/sync users with Auto Create User (English username + default password 123456)
   app.post('/api/users/batch', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const { users: incomingUsers } = req.body;
     if (!Array.isArray(incomingUsers) || incomingUsers.length === 0) {
@@ -3873,7 +3899,7 @@ async function startServer() {
           ? normalizeIdentifierText(existing.username)
           : isSuperBatchUser
             ? 'kritpipat'
-            : extractFirstName(cleanFullName, takenUsernames));
+            : generateAsciiUsername(cleanFullName, targetPosition, item.employeeCode, takenUsernames));
       if (!cleanUsername) continue;
       takenUsernames.add(cleanUsername.toLowerCase());
 
@@ -3909,7 +3935,7 @@ async function startServer() {
       }
 
       const cleanPw = item.password !== undefined ? normalizePasswordText(item.password) : '';
-      const defaultBatchPw = isSuperBatchUser ? 'Krit@2026' : '1234';
+      const defaultBatchPw = isSuperBatchUser ? 'Krit@2026' : '123456';
 
       if (existingIdx !== -1 && existing) {
         const duplicateUsername = db.users.some(
@@ -5453,9 +5479,9 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
           if (!restored.passwordHash && !restored.passwordDisabled) {
             restored.passwordHash =
               existingHashesById.get(restored.id) ||
-              (restored.username === 'admin' || restored.id === 'usr_admin'
+              (restored.username === 'admin' || restored.username === 'kritpipat' || restored.id === 'usr_admin'
                 ? defaultUsers[0].passwordHash
-                : hashPasswordSync('1234'));
+                : hashPasswordSync('123456'));
           }
           delete restored.password;
           return restored;

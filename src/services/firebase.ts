@@ -392,6 +392,51 @@ function extractFirstName(fullName: string): string {
   return (withoutParens.split(/\s+/)[0] || stripThaiHonorific(fullName) || 'user').trim();
 }
 
+const THAI_TRANSLIT_MAP: Record<string, string> = {
+  'ก': 'k', 'ข': 'kh', 'ฃ': 'kh', 'ค': 'kh', 'ฅ': 'kh', 'ฆ': 'kh', 'ง': 'ng',
+  'จ': 'j', 'ฉ': 'ch', 'ช': 'ch', 'ซ': 's', 'ฌ': 'ch', 'ญ': 'y', 'ฎ': 'd',
+  'ฏ': 't', 'ฐ': 'th', 'ฑ': 'th', 'ฒ': 'th', 'ณ': 'n', 'ด': 'd', 'ต': 't',
+  'ถ': 'th', 'ท': 'th', 'ธ': 'th', 'น': 'n', 'บ': 'b', 'ป': 'p', 'ผ': 'ph',
+  'ฝ': 'f', 'พ': 'ph', 'ฟ': 'f', 'ภ': 'ph', 'ม': 'm', 'ย': 'y', 'ร': 'r',
+  'ล': 'l', 'ว': 'w', 'ศ': 's', 'ษ': 's', 'ส': 's', 'ห': 'h', 'ฬ': 'l',
+  'อ': 'o', 'ฮ': 'h',
+  'ะ': 'a', 'า': 'a', 'ิ': 'i', 'ี': 'i', 'ึ': 'ue', 'ื': 'ue', 'ุ': 'u', 'ู': 'u',
+  'เ': 'e', 'แ': 'ae', 'โ': 'o', 'ไ': 'ai', 'ใ': 'ai', 'ำ': 'am', 'ั': 'a', '็': '',
+  '่': '', '้': '', '๊': '', '๋': '', '์': '', 'ๆ': '', 'ฯ': '',
+};
+
+function generateAsciiUsername(
+  fullName: string,
+  position: string | undefined,
+  employeeCode: string | undefined,
+  takenUsernames?: Set<string>
+): string {
+  const cleanName = stripThaiHonorific(fullName);
+  const baseParts = cleanName
+    .split(/\s+/)
+    .map((part) =>
+      Array.from(part.replace(/\([^)]*\)/g, ''))
+        .map((ch) => (/[a-zA-Z0-9]/.test(ch) ? ch.toLowerCase() : THAI_TRANSLIT_MAP[ch] ?? ''))
+        .join('')
+    )
+    .filter(Boolean);
+
+  const callsignDigits = (String(position || '').match(/\d+/) || String(employeeCode || '').match(/\d+/) || [])[0] || '';
+  const rawSlug = (baseParts[0] || 'user').replace(/[^a-z0-9]/g, '').slice(0, 12) || 'user';
+  const suffix = callsignDigits ? `.${callsignDigits}` : '';
+  let candidate = `${rawSlug}${suffix}`.replace(/^\.+|\.+$/g, '') || 'user';
+
+  if (takenUsernames) {
+    let counter = 1;
+    while (takenUsernames.has(candidate.toLowerCase())) {
+      candidate = `${rawSlug}${suffix}_${counter}`;
+      counter++;
+    }
+    takenUsernames.add(candidate.toLowerCase());
+  }
+  return candidate.toLowerCase();
+}
+
 function matchesUserIdentifier(u: User, cleanIdentifier: string): boolean {
   const lowerIdentifier = cleanIdentifier.toLowerCase();
   const compactIdentifier = cleanIdentifier.replace(/\s+/g, '').toLowerCase();
@@ -938,7 +983,7 @@ export async function saveUserToFirestore(
       const defaultFallbackPw =
         cleanUsername.toLowerCase() === 'kritpipat' || existing?.id === 'usr_admin'
           ? 'Krit@2026'
-          : '1234';
+          : '123456';
       const fallbackPlain = existing?.password
         ? normalizePasswordText(existing.password)
         : defaultFallbackPw;
@@ -1078,6 +1123,10 @@ export async function batchImportUsersToFirestore(
     const nowIso = new Date().toISOString();
     const touchedUsersMap = new Map<string, User>();
 
+    const takenUsernames = new Set<string>(
+      existingUsers.map((ex) => normalizeIdentifierText(ex.username).toLowerCase()).filter(Boolean)
+    );
+
     for (const u of incomingUsers) {
       if (!u.fullName) continue;
       const rawUname = u.username ? normalizeIdentifierText(u.username).toLowerCase() : '';
@@ -1086,24 +1135,26 @@ export async function batchImportUsersToFirestore(
           (u.id && ex.id === u.id) ||
           (rawUname && normalizeIdentifierText(ex.username).toLowerCase() === rawUname)
       );
-      const cleanUname =
-        rawUname ||
-        existing?.username ||
-        extractFirstName(String(u.fullName));
-      const deptId = u.departmentId || existing?.departmentId || 'dep_ems_rescue';
-      const dept =
-        depts.find((d) => d.id === deptId) ||
-        STANDARD_DEPARTMENTS.find((d) => d.id === deptId);
-
-      const cleanInputPw = u.password !== undefined ? normalizePasswordText(u.password) : '';
       const targetPosition = u.position !== undefined ? String(u.position).trim() : (existing?.position || 'เจ้าหน้าที่ทั่วไป');
       const resolvedRole = inferRoleFromPosition(targetPosition, u.role || existing?.role);
       const isSuperBatch =
         resolvedRole === 'ROLE_SUPER_ADMIN' ||
         existing?.id === 'usr_admin' ||
         String(u.fullName || '').includes('กริชพิพัฒน์') ||
-        cleanUname.toLowerCase() === 'kritpipat';
-      const defaultBatchPw = isSuperBatch ? 'Krit@2026' : '1234';
+        rawUname === 'kritpipat';
+      const cleanUname =
+        rawUname ||
+        existing?.username ||
+        (isSuperBatch
+          ? 'kritpipat'
+          : generateAsciiUsername(String(u.fullName), targetPosition, u.employeeCode, takenUsernames));
+      const deptId = u.departmentId || existing?.departmentId || 'dep_ems_rescue';
+      const dept =
+        depts.find((d) => d.id === deptId) ||
+        STANDARD_DEPARTMENTS.find((d) => d.id === deptId);
+
+      const cleanInputPw = u.password !== undefined ? normalizePasswordText(u.password) : '';
+      const defaultBatchPw = isSuperBatch ? 'Krit@2026' : '123456';
 
       if (existing) {
         const { password: _legacy, ...restExisting } = existing;
