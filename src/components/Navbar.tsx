@@ -1,22 +1,27 @@
 import React from 'react';
-import { User, isAdminRole, isSuperAdminRole, isVolunteerRole, getRoleLabelThai } from '../types';
+import {
+  User,
+  isAdminRole,
+  isSuperAdminRole,
+  isManagerRole,
+  isVolunteerRole,
+  getRoleLabelThai,
+} from '../types';
+import type { StatusMonitorSnapshot } from '../services/api';
 import {
   ShieldCheck,
-  Building2,
   LogOut,
   Smartphone,
   Monitor,
   Wifi,
   WifiOff,
   RefreshCw,
-  Bell,
   HeartHandshake,
   Briefcase,
   Apple,
-  Download,
   Database,
   QrCode,
-  Share2,
+  Users,
 } from 'lucide-react';
 
 export type DeviceMode = 'desktop' | 'ios' | 'android';
@@ -33,6 +38,7 @@ interface NavbarProps {
   isSyncing: boolean;
   onRefreshAll?: () => void;
   isRefreshing?: boolean;
+  statusMonitor?: StatusMonitorSnapshot;
   onOpenShareModal: () => void;
   onOpenDatabaseModal?: () => void;
 }
@@ -49,12 +55,25 @@ export const Navbar: React.FC<NavbarProps> = ({
   isSyncing,
   onRefreshAll,
   isRefreshing,
+  statusMonitor,
   onOpenShareModal,
   onOpenDatabaseModal,
 }) => {
   const isAdmin = isAdminRole(currentUser.role);
   const isSuperAdmin = isSuperAdminRole(currentUser.role);
+  const isManager = isManagerRole(currentUser.role);
   const isVolunteer = isVolunteerRole(currentUser.role);
+
+  const statusTone =
+    statusMonitor?.state === 'error'
+      ? 'text-rose-700 bg-rose-50 border-rose-200'
+      : statusMonitor?.state === 'retrying'
+      ? 'text-amber-700 bg-amber-50 border-amber-200'
+      : statusMonitor?.state === 'api_fallback'
+      ? 'text-sky-700 bg-sky-50 border-sky-200'
+      : statusMonitor?.state === 'cache'
+      ? 'text-indigo-700 bg-indigo-50 border-indigo-200'
+      : 'text-emerald-700 bg-emerald-50 border-emerald-200';
 
   return (
     <header className="sticky top-0 z-40 w-full bg-white/95 backdrop-blur-md border-b border-slate-200 pt-safe">
@@ -81,18 +100,28 @@ export const Navbar: React.FC<NavbarProps> = ({
 
         {/* Right Action Tools */}
         <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+          {/* Live Connection / Cache Status Pill */}
+          {statusMonitor && (
+            <div
+              className={`hidden 2xl:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-[11px] font-semibold shrink-0 ${statusTone}`}
+              title={statusMonitor.detail || statusMonitor.label}
+            >
+              <span className="truncate max-w-[160px]">{statusMonitor.label}</span>
+            </div>
+          )}
+
           {/* Offline Sync Button */}
           {offlineQueueCount > 0 && (
             <button
               type="button"
               onClick={onSyncOffline}
               disabled={isSyncing || !isOnline}
-              className="px-2 sm:px-2.5 py-1.5 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-[11px] sm:text-xs font-bold flex items-center gap-1 sm:gap-1.5 transition active:scale-95 animate-pulse shadow-xs disabled:opacity-50 cursor-pointer shrink-0"
+              className="px-2 sm:px-2.5 py-1.5 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-[11px] sm:text-xs font-bold flex items-center gap-1 sm:gap-1.5 transition active:scale-95 shadow-xs disabled:opacity-50 cursor-pointer shrink-0"
               title="กดเพื่อส่งข้อมูลที่บันทึกไว้ขณะออฟไลน์ขึ้นเซิร์ฟเวอร์"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
               <span className="hidden xl:inline">ซิงค์ออฟไลน์</span>
-              <span>({offlineQueueCount})</span>
+              <span className="tabular-nums">({offlineQueueCount})</span>
             </button>
           )}
 
@@ -112,7 +141,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               </>
             ) : (
               <>
-                <WifiOff className="w-3.5 h-3.5 text-amber-500 animate-pulse" />
+                <WifiOff className="w-3.5 h-3.5 text-amber-500" />
                 <span className="hidden sm:inline">ออฟไลน์</span>
               </>
             )}
@@ -124,11 +153,10 @@ export const Navbar: React.FC<NavbarProps> = ({
               type="button"
               onClick={onOpenDatabaseModal || onRefreshAll}
               className="px-2 sm:px-2.5 py-1.5 text-slate-700 hover:text-indigo-700 text-[11px] font-semibold flex items-center gap-1 sm:gap-1.5 transition cursor-pointer"
-              title="ตรวจสอบความปลอดภัยและสถานะฐานข้อมูลกลาง ป้องกันข้อมูลสูญหาย"
+              title={statusMonitor ? `${statusMonitor.label} • ฐานข้อมูลกลาง` : 'ตรวจสอบความปลอดภัยและสถานะฐานข้อมูลกลาง'}
             >
               <Database className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
               <span className="hidden xl:inline">ฐานข้อมูลกลาง</span>
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" title="ออนไลน์และเชื่อมต่อฐานข้อมูลกลาง" />
             </button>
 
             {onRefreshAll && (
@@ -233,6 +261,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                   ? 'bg-purple-600'
                   : isAdmin
                   ? 'bg-amber-500'
+                  : isManager
+                  ? 'bg-sky-600'
                   : isVolunteer
                   ? 'bg-emerald-600'
                   : 'bg-indigo-600'
@@ -240,8 +270,9 @@ export const Navbar: React.FC<NavbarProps> = ({
               title={getRoleLabelThai(currentUser.role)}
             >
               {isAdmin && <ShieldCheck className="w-3.5 h-3.5 sm:w-4 sm:h-4" />}
+              {isManager && <Users className="w-3.5 h-3.5 sm:w-4 sm:h-4" />}
               {isVolunteer && <HeartHandshake className="w-3.5 h-3.5 sm:w-4 sm:h-4" />}
-              {!isAdmin && !isVolunteer && <Briefcase className="w-3.5 h-3.5 sm:w-4 sm:h-4" />}
+              {!isAdmin && !isManager && !isVolunteer && <Briefcase className="w-3.5 h-3.5 sm:w-4 sm:h-4" />}
             </span>
 
             {/* Logout */}

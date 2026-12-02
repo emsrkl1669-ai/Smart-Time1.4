@@ -7,6 +7,7 @@ import {
   UserDocument,
   isAdminRole,
   isSuperAdminRole,
+  isManagerRole,
   isVolunteerRole,
   normalizeRole,
   hasVolunteerPositionPrefix,
@@ -60,8 +61,22 @@ interface AdminUserManagementProps {
   users: User[];
   departments: Department[];
   locations?: WorkLocation[];
+  sessionPasswords?: Record<string, string>;
+  onPasswordIssued?: (entries: Record<string, string>) => void;
+  onPasswordRemoved?: (userId: string) => void;
   onRefresh: () => void;
   onShareUser?: (user: User) => void;
+}
+
+function generateClientTempPassword(length = 8): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+  const buf = new Uint32Array(length);
+  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+    window.crypto.getRandomValues(buf);
+  } else {
+    for (let i = 0; i < length; i++) buf[i] = Math.floor(Math.random() * alphabet.length);
+  }
+  return Array.from(buf, (n) => alphabet.charAt(n % alphabet.length)).join('');
 }
 
 // 9 Required Departments in Exact Order
@@ -99,6 +114,9 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
   users,
   departments,
   locations = [],
+  sessionPasswords = {},
+  onPasswordIssued,
+  onPasswordRemoved,
   onRefresh,
   onShareUser,
 }) => {
@@ -138,7 +156,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
     return list;
   }, [departments]);
 
-  const [activeTab, setActiveTab] = useState<'users' | 'departments'>('users');
+  const [activeTab, setActiveTab] = useState<'users' | 'credentials' | 'departments'>('users');
   const [searchQuery, setSearchQuery] = useState('');
   const [filterRole, setFilterRole] = useState<string>('all');
   const [filterDepartment, setFilterDepartment] = useState<string>('all');
@@ -187,13 +205,32 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
   const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
   const [showRoleMatrix, setShowRoleMatrix] = useState(false);
 
-  // User passwords and credentials distribution (Central Database)
-  const [passwordsMap, setPasswordsMap] = useState<Record<string, string>>({});
+  // User passwords and credentials distribution (In-memory session map only, never persisted in plaintext)
+  const [localPasswordsMap, setLocalPasswordsMap] = useState<Record<string, string>>({});
+  const passwordsMap = React.useMemo(
+    () => ({ ...localPasswordsMap, ...sessionPasswords }),
+    [localPasswordsMap, sessionPasswords]
+  );
+  const recordIssuedPasswords = (entries: Record<string, string>) => {
+    setLocalPasswordsMap((prev) => ({ ...prev, ...entries }));
+    onPasswordIssued?.(entries);
+  };
   const [copiedUserId, setCopiedUserId] = useState<string | null>(null);
+  const [copiedUsernameId, setCopiedUsernameId] = useState<string | null>(null);
   const [copiedToast, setCopiedToast] = useState<string | null>(null);
   const [resetModalUser, setResetModalUser] = useState<User | null>(null);
   const [resetPasswordInput, setResetPasswordInput] = useState('');
+  const [resetRequireChange, setResetRequireChange] = useState(false);
   const [showPasswordMap, setShowPasswordMap] = useState<Record<string, boolean>>({});
+  const [revealAllSessionPasswords, setRevealAllSessionPasswords] = useState(false);
+
+  // Credentials Directory Bulk Issuance States
+  const [selectedCredentialUserIds, setSelectedCredentialUserIds] = useState<string[]>([]);
+  const [isBulkResetOpen, setIsBulkResetOpen] = useState(false);
+  const [bulkMode, setBulkMode] = useState<'random' | 'custom'>('random');
+  const [bulkCustomPassword, setBulkCustomPassword] = useState('');
+  const [bulkRequireChange, setBulkRequireChange] = useState(true);
+  const [bulkError, setBulkError] = useState<string | null>(null);
 
   // CSV Import/Export Modal states
   const [isCsvImportOpen, setIsCsvImportOpen] = useState(false);
@@ -202,27 +239,57 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
   const [csvPreviewRows, setCsvPreviewRows] = useState<any[]>([]);
 
   const handleExportUsersCsv = () => {
-    const headers = ['ลำดับ', 'รหัสพนักงาน', 'ชื่อ-นามสกุล', 'สิทธิ์/บทบาท', 'กลุ่ม/แผนก', 'ตำแหน่ง', 'เบอร์โทรศัพท์', 'Username', 'รหัสผ่าน', 'จุดปฏิบัติงาน'];
+    const csvSafe = (val: unknown) => {
+      const str = String(val ?? '').replace(/\r?\n/g, ' ');
+      const formulaSafe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+      return `"${formulaSafe.replace(/"/g, '""')}"`;
+    };
+    const headers = [
+      'ลำดับ',
+      'รหัสพนักงาน',
+      'ชื่อ-นามสกุล',
+      'สิทธิ์/บทบาท',
+      'กลุ่ม/แผนก',
+      'ตำแหน่ง',
+      'เบอร์โทรศัพท์',
+      'Username',
+      'รหัสผ่าน / สถานะรหัสผ่าน',
+      'สถานะบัญชี',
+      'เข้าสู่ระบบล่าสุด',
+      'จุดปฏิบัติงาน',
+    ];
     const rows = users.map((u, i) => {
-      const pw = passwordsMap[u.id] || 'เข้ารหัสด้วย bcrypt (รีเซ็ตได้)';
+      const issuedPw = passwordsMap[u.id];
+      const pwCell = issuedPw
+        ? issuedPw
+        : u.passwordDisabled
+        ? 'ปิดใช้งานรหัสผ่าน'
+        : 'เข้ารหัส bcrypt-12 (ออกรหัสชั่วคราวใหม่ได้)';
+      const accountState = u.account_locked
+        ? 'ถูกล็อก'
+        : u.status === 'active'
+        ? 'ใช้งานปกติ'
+        : 'ระงับการใช้งาน';
       const roleThai = getRoleLabelThai(u.role);
       return [
         i + 1,
-        `"${u.employeeCode || ''}"`,
-        `"${u.fullName}"`,
-        `"${roleThai}"`,
-        `"${u.departmentName || ''}"`,
-        `"${u.position || ''}"`,
-        `"${u.phoneNumber || ''}"`,
-        `"${u.username}"`,
-        `"${pw}"`,
-        `"${u.assignedLocationName || ''}"`,
+        csvSafe(u.employeeCode || ''),
+        csvSafe(u.fullName),
+        csvSafe(roleThai),
+        csvSafe(u.departmentName || ''),
+        csvSafe(u.position || ''),
+        csvSafe(u.phoneNumber || ''),
+        csvSafe(u.username),
+        csvSafe(pwCell),
+        csvSafe(accountState),
+        csvSafe(u.last_login || u.lastLoginAt || '-'),
+        csvSafe(u.assignedLocationName || ''),
       ].join(',');
     });
 
     const csvContent = '\uFEFF' + [headers.join(','), ...rows].join('\n');
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    triggerBrowserDownload(blob, `smart_attendance_users_${getThaiDateTime().dateStr}.csv`);
+    triggerBrowserDownload(blob, `smart_attendance_credentials_${getThaiDateTime().dateStr}.csv`);
   };
 
   const parseCsvPreview = (text: string) => {
@@ -403,27 +470,34 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
 
   const loadPasswords = async () => {
     try {
-      const list = await api.getUsersWithPasswords();
-      setPasswordsMap((prev) => {
-        const map: Record<string, string> = { ...prev };
-        list.forEach((u) => {
-          if (u.id && (u as any).password) {
-            map[u.id] = (u as any).password;
-          }
-        });
-        return map;
-      });
+      await api.getUsersWithPasswords();
     } catch (e) {
-      console.warn('Could not load passwords', e);
+      console.warn('Could not refresh admin user directory', e);
     }
   };
 
   useEffect(() => {
     loadPasswords();
-  }, [users]);
+  }, [users.length]);
+
+  const handleCopyUsernameOnly = async (user: User) => {
+    const cleanUsername = normalizeIdentifier(user.username) || user.username;
+    await copyTextToClipboard(cleanUsername);
+    setCopiedUsernameId(user.id);
+    setCopiedToast(`คัดลอก Username "${cleanUsername}" ของ ${user.fullName} แล้ว`);
+    setTimeout(() => {
+      setCopiedUsernameId(null);
+      setCopiedToast(null);
+    }, 2500);
+  };
 
   const handleCopyCredentials = async (user: User) => {
-    const pw = passwordsMap[user.id] || 'เข้ารหัสด้วย bcrypt (กดรีเซ็ตเพื่อตั้งใหม่)';
+    const issuedPw = passwordsMap[user.id];
+    const pw = issuedPw
+      ? issuedPw
+      : user.passwordDisabled
+      ? 'ปิดใช้งานรหัสผ่าน (กรุณาตั้งรหัสใหม่ก่อนเข้าสู่ระบบ)'
+      : 'รหัสผ่านส่วนตัวของท่าน (หากลืมให้ผู้ดูแลระบบตั้งรหัสชั่วคราวใหม่)';
     const cleanUsername = normalizeIdentifier(user.username) || user.username;
     const personalUrl = `${getPublicAppUrl()}?u=${encodeURIComponent(cleanUsername)}`;
     const text = `🔐 ข้อมูลเข้าใช้งานระบบ Smart Time Attendance (ความลับเฉพาะบุคคล)\n` +
@@ -441,7 +515,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
 
     await copyTextToClipboard(text);
     setCopiedUserId(user.id);
-    setCopiedToast(`คัดลอกข้อมูลและรหัสผ่านของ "${user.fullName}" เรียบร้อยแล้ว สามารถส่งต่อใน LINE ได้ทันที`);
+    setCopiedToast(`คัดลอกข้อมูลเข้าระบบของ "${user.fullName}" เรียบร้อยแล้ว สามารถส่งต่อใน LINE ได้ทันที`);
     setTimeout(() => {
       setCopiedUserId(null);
       setCopiedToast(null);
@@ -451,20 +525,65 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
   const handleResetPasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const newPw = normalizePassword(resetPasswordInput);
-    if (!resetModalUser || !newPw) return;
+    if (!resetModalUser || newPw.length < 4) {
+      setResetError('กรุณากรอกรหัสผ่านใหม่อย่างน้อย 4 ตัวอักษร');
+      return;
+    }
     setResetError(null);
     try {
       setIsLoading(true);
-      await api.resetUserPassword(resetModalUser.id, newPw);
-      setPasswordsMap((prev) => ({ ...prev, [resetModalUser.id]: newPw }));
-      await loadPasswords();
-      setCopiedToast(`เปลี่ยนรหัสผ่านของ "${resetModalUser.fullName}" สำเร็จ`);
+      await api.resetUserPassword(resetModalUser.id, newPw, {
+        requirePasswordChange: resetRequireChange,
+      });
+      recordIssuedPasswords({ [resetModalUser.id]: newPw });
+      setShowPasswordMap((prev) => ({ ...prev, [resetModalUser.id]: true }));
+      setCopiedToast(
+        `ตั้งรหัสผ่านใหม่ของ "${resetModalUser.fullName}" (@${resetModalUser.username}) สำเร็จ — กดคัดลอกส่งต่อได้ทันที`
+      );
       setResetModalUser(null);
       setResetPasswordInput('');
-      setTimeout(() => setCopiedToast(null), 3500);
+      setResetRequireChange(false);
+      setTimeout(() => setCopiedToast(null), 4000);
       onRefresh();
     } catch (err: any) {
       setResetError(err.message || 'รีเซ็ตรหัสผ่านไม่สำเร็จ');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleBulkResetSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (selectedCredentialUserIds.length === 0) return;
+    if (bulkMode === 'custom' && normalizePassword(bulkCustomPassword).length < 4) {
+      setBulkError('กรุณากำหนดรหัสผ่านชั่วคราวอย่างน้อย 4 ตัวอักษร');
+      return;
+    }
+    setBulkError(null);
+    setIsLoading(true);
+    try {
+      const res = await api.bulkResetUserPasswords({
+        userIds: selectedCredentialUserIds,
+        mode: bulkMode,
+        customPassword: bulkMode === 'custom' ? normalizePassword(bulkCustomPassword) : undefined,
+        requirePasswordChange: bulkRequireChange,
+      });
+      const newMap: Record<string, string> = {};
+      res.credentials.forEach((item) => {
+        newMap[item.id] = item.temporaryPassword;
+      });
+      recordIssuedPasswords(newMap);
+      setRevealAllSessionPasswords(true);
+      setIsBulkResetOpen(false);
+      setBulkCustomPassword('');
+      setSelectedCredentialUserIds([]);
+      setCopiedToast(
+        `${res.message} — ระบบแสดงรหัสชั่วคราวในตารางนี้ชั่วคราวแล้ว (สามารถคัดลอกหรือส่งออก CSV ได้ทันที)`
+      );
+      setTimeout(() => setCopiedToast(null), 5500);
+      onRefresh();
+    } catch (err: any) {
+      setBulkError(err?.message || 'ออกรหัสผ่านชั่วคราวไม่สำเร็จ');
     } finally {
       setIsLoading(false);
     }
@@ -535,11 +654,12 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
     setActionError(null);
     try {
       const updated = await api.removeUserPassword(removePasswordUser.id);
-      setPasswordsMap((prev) => {
+      setLocalPasswordsMap((prev) => {
         const next = { ...prev };
         delete next[removePasswordUser.id];
         return next;
       });
+      onPasswordRemoved?.(removePasswordUser.id);
       setCopiedToast(`ลบรหัสผ่านของ "${updated.fullName}" เรียบร้อยแล้ว (ผู้ใช้จะไม่สามารถเข้าสู่ระบบจนกว่าจะตั้งรหัสผ่านใหม่)`);
       setRemovePasswordUser(null);
       setTimeout(() => setCopiedToast(null), 4500);
@@ -635,7 +755,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
 
         const updated = await api.updateUser(editingUser.id, payload);
         if (newPassword) {
-          setPasswordsMap((prev) => ({ ...prev, [editingUser.id]: newPassword }));
+          recordIssuedPasswords({ [editingUser.id]: newPassword });
         }
         await loadPasswords();
         setEditingUser(null);
@@ -653,10 +773,10 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
           username: cleanUname,
           password: cleanPw,
         });
-        setPasswordsMap((prev) => ({ ...prev, [created.id]: cleanPw }));
+        recordIssuedPasswords({ [created.id]: cleanPw });
         await loadPasswords();
         setIsAddUserOpen(false);
-        setCopiedToast(`เพิ่มผู้ใช้งาน "${created.fullName}" สำเร็จแล้ว`);
+        setCopiedToast(`เพิ่มผู้ใช้งาน "${created.fullName}" (@${created.username}) สำเร็จแล้ว`);
         setTimeout(() => setCopiedToast(null), 4000);
       }
       onRefresh();
@@ -800,6 +920,19 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
 
           <button
             type="button"
+            onClick={() => setActiveTab('credentials')}
+            className={`px-3.5 sm:px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition flex items-center gap-2 cursor-pointer ${
+              activeTab === 'credentials'
+                ? 'bg-emerald-600 text-white shadow-xs'
+                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+            }`}
+          >
+            <KeyRound className="w-4 h-4 shrink-0" />
+            <span>บัญชี & รหัสผ่านทั้งหมด ({users.length})</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setActiveTab('departments')}
             className={`px-3.5 sm:px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition flex items-center gap-2 cursor-pointer ${
               activeTab === 'departments'
@@ -812,13 +945,13 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
           </button>
         </div>
 
-        {activeTab === 'users' ? (
+        {activeTab === 'users' || activeTab === 'credentials' ? (
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={handleExportUsersCsv}
               className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs sm:text-sm font-semibold rounded-xl flex items-center justify-center gap-1.5 transition cursor-pointer"
-              title="ส่งออกรายชื่อและรหัสผ่านทั้งหมดเป็นไฟล์ CSV สำหรับ Excel"
+              title="ส่งออกรายชื่อ Username และสถานะรหัสผ่านทั้งหมดเป็นไฟล์ CSV สำหรับ Excel"
             >
               <Download className="w-4 h-4 text-slate-600" />
               <span>ส่งออก CSV</span>
@@ -880,6 +1013,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                 <option value="all">ทุกสิทธิ์ / ทุกบทบาท</option>
                 <option value="ROLE_SUPER_ADMIN">🛡️ Super Admin</option>
                 <option value="ROLE_ADMIN">👑 ผู้ดูแลระบบ (Admin)</option>
+                <option value="ROLE_MANAGER">👔 หัวหน้าแผนก (Manager)</option>
                 <option value="ROLE_EMPLOYEE">💼 พนักงาน (Employee)</option>
                 <option value="ROLE_VOLUNTEER">🤝 อาสาสมัคร (Volunteer)</option>
               </select>
@@ -962,7 +1096,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
 
           {/* Role Permissions Summary Matrix */}
           {showRoleMatrix && (
-            <div className="mx-4 mb-3 p-4 rounded-2xl bg-slate-50 border border-slate-200 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3 text-xs">
+            <div className="mx-4 mb-3 p-4 rounded-2xl bg-slate-50 border border-slate-200 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-3 text-xs">
               <div className="p-3 bg-white rounded-xl border border-purple-200 space-y-1.5">
                 <div className="font-bold text-purple-800 flex items-center gap-1.5">
                   <ShieldCheck className="w-4 h-4" /> Super Admin (ROLE_SUPER_ADMIN)
@@ -981,6 +1115,16 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                   <li>ดูข้อมูลลงเวลา รูปถ่าย GPS IP และแผนที่ทุกคนแบบ Real-Time</li>
                   <li>จัดการ รีเซ็ตรหัสผ่าน และปลดล็อกบัญชีพนักงาน/อาสาสมัคร</li>
                   <li>สำรอง/กู้คืนฐานข้อมูล และส่งออกรายงาน Excel/PDF QR</li>
+                </ul>
+              </div>
+              <div className="p-3 bg-white rounded-xl border border-sky-200 space-y-1.5">
+                <div className="font-bold text-sky-800 flex items-center gap-1.5">
+                  <Users className="w-4 h-4" /> หัวหน้าแผนก (ROLE_MANAGER)
+                </div>
+                <ul className="text-[11px] text-slate-600 space-y-1 list-disc list-inside">
+                  <li>ดูเวลาเข้า-ออก รูปถ่าย และ GPS เฉพาะบุคลากรในแผนกตนเอง</li>
+                  <li>ดึงรายงาน Excel/PDF ของแผนกและลงเวลาของตนเองได้</li>
+                  <li>แยกสิทธิ์ไม่เข้าถึงการตั้งค่าระบบหรือแผนกอื่น</li>
                 </ul>
               </div>
               <div className="p-3 bg-white rounded-xl border border-indigo-200 space-y-1.5">
@@ -1066,6 +1210,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                     const isSuperAdmin = isSuperAdminRole(user.role);
                     const isVolunteer = isVolunteerRole(user.role);
                     const isAdmin = isAdminRole(user.role);
+                    const isManager = isManagerRole(user.role);
                     const canManage = canManageTargetRole(actorRole, user.role);
                     return (
                       <tr key={user.id} className="hover:bg-slate-50/70 transition">
@@ -1097,8 +1242,16 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                         {/* Credentials Column for Multi-device login */}
                         <td className="py-3 px-4">
                           <div className="space-y-1">
-                            <div className="flex items-center gap-1 font-mono text-xs font-semibold text-slate-800">
+                            <div className="flex items-center gap-1.5 font-mono text-xs font-semibold text-slate-800">
                               <span className="text-indigo-600 font-bold"><span className="select-none">@</span>{user.username}</span>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyUsernameOnly(user)}
+                                className="text-[10px] text-slate-400 hover:text-indigo-600 p-0.5 rounded transition cursor-pointer"
+                                title="คัดลอก Username"
+                              >
+                                {copiedUsernameId === user.id ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                              </button>
                             </div>
                             {user.passwordDisabled ? (
                               <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-orange-50 text-orange-700 border border-orange-200 text-[10px] font-semibold">
@@ -1108,9 +1261,15 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                             ) : (
                               <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
                                 <span className="text-slate-400 font-mono text-[10px]">PASS:</span>
-                                <span className="font-mono bg-slate-100 px-1.5 py-0.5 rounded text-slate-700 text-[10px]">
-                                  {showPasswordMap[user.id]
-                                    ? (passwordsMap[user.id] || 'เข้ารหัส bcrypt (กดรูปกุญแจเพื่อตั้งใหม่)')
+                                <span
+                                  className={`font-mono px-1.5 py-0.5 rounded text-[10px] ${
+                                    passwordsMap[user.id] && (showPasswordMap[user.id] || revealAllSessionPasswords)
+                                      ? 'bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold'
+                                      : 'bg-slate-100 text-slate-700'
+                                  }`}
+                                >
+                                  {showPasswordMap[user.id] || revealAllSessionPasswords
+                                    ? (passwordsMap[user.id] || 'เข้ารหัส bcrypt-12 (กดรูปกุญแจเพื่อตั้งรหัสชั่วคราว)')
                                     : '••••••••'}
                                 </span>
                                 <button
@@ -1167,14 +1326,17 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                                 ? 'bg-purple-100 text-purple-800'
                                 : isAdmin
                                 ? 'bg-amber-100 text-amber-800'
+                                : isManager
+                                ? 'bg-sky-100 text-sky-800'
                                 : isVolunteer
                                 ? 'bg-emerald-100 text-emerald-800'
                                 : 'bg-indigo-100 text-indigo-800'
                             }`}
                           >
                             {isAdmin && <Shield className="w-3 h-3" />}
+                            {isManager && <Users className="w-3 h-3" />}
                             {isVolunteer && <HeartHandshake className="w-3 h-3" />}
-                            {!isAdmin && !isVolunteer && <Briefcase className="w-3 h-3" />}
+                            {!isAdmin && !isManager && !isVolunteer && <Briefcase className="w-3 h-3" />}
                             {getRoleLabelThai(user.role)}
                           </span>
                         </td>
@@ -1337,6 +1499,369 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
         </div>
       )}
 
+      {/* TAB 2: ALL USERNAMES & CREDENTIALS DIRECTORY */}
+      {activeTab === 'credentials' && (() => {
+        const manageableFilteredIds = filteredUsers
+          .filter((u) => canManageTargetRole(actorRole, u.role))
+          .map((u) => u.id);
+        const allManageableSelected =
+          manageableFilteredIds.length > 0 &&
+          manageableFilteredIds.every((id) => selectedCredentialUserIds.includes(id));
+        const activePasswordCount = users.filter((u) => !u.passwordDisabled).length;
+        const pendingFirstChangeCount = users.filter((u) => u.password_changed === false && !u.passwordDisabled).length;
+        const lockedOrDisabledCount = users.filter((u) => u.account_locked || u.passwordDisabled).length;
+        const issuedInSessionCount = users.filter((u) => Boolean(passwordsMap[u.id])).length;
+
+        return (
+          <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs">
+            {/* Security & Usage Banner */}
+            <div className="m-4 p-4 bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white rounded-2xl border border-slate-800 space-y-2.5">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <div className="p-2.5 bg-emerald-500/20 text-emerald-300 rounded-xl border border-emerald-400/30 shrink-0">
+                    <ShieldCheck className="w-5 h-5" />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-sm font-bold text-white">
+                        ศูนย์ข้อมูล Username และรหัสผ่านบุคลากรทั้งหมด ({users.length} บัญชี)
+                      </h3>
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-400/30">
+                        Bcrypt 12-Round Protected
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-300 leading-relaxed max-w-3xl">
+                      ระบบแสดง <b>ชื่อผู้ใช้งาน (Username)</b> และสถานะรหัสผ่านของบุคลากรทุกคนแบบเรียลไทม์ รหัสผ่านเดิมจะถูกเข้ารหัสทางเดียวด้วย <b>Bcrypt 12-Round</b> (ไม่สามารถถอดรหัสย้อนกลับได้) หาก Admin ต้องการส่งรหัสใหม่ให้พนักงาน/อาสาสมัคร สามารถกด <b>"ตั้ง/สุ่มรหัส"</b> รายบุคคล หรือเลือกหลายคนแล้วกด <b>"ออกรหัสผ่านชั่วคราวแบบกลุ่ม"</b> เพื่อดู คัดลอก หรือส่งออก CSV ได้ทันทีในหน้านี้
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setRevealAllSessionPasswords((prev) => !prev)}
+                    className="px-3 py-2 bg-white/10 hover:bg-white/20 text-white text-xs font-semibold rounded-xl border border-white/15 flex items-center gap-1.5 transition cursor-pointer"
+                  >
+                    {revealAllSessionPasswords ? <EyeOff className="w-3.5 h-3.5 text-amber-300" /> : <Eye className="w-3.5 h-3.5 text-emerald-300" />}
+                    <span>{revealAllSessionPasswords ? 'ซ่อนรหัสในเซสชัน' : 'เปิดดูรหัสที่ตั้งใหม่'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedCredentialUserIds.length === 0 || isLoading}
+                    onClick={() => {
+                      setBulkError(null);
+                      setBulkMode('random');
+                      setBulkCustomPassword('');
+                      setBulkRequireChange(true);
+                      setIsBulkResetOpen(true);
+                    }}
+                    className="px-3.5 py-2 bg-emerald-500 hover:bg-emerald-600 disabled:opacity-40 text-white text-xs font-bold rounded-xl shadow-xs flex items-center gap-1.5 transition cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>ออกรหัสชั่วคราว ({selectedCredentialUserIds.length})</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Quick Summary Counters */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-white/10 text-xs">
+                <div className="bg-white/5 rounded-xl px-3 py-2 border border-white/10">
+                  <div className="text-[10px] text-slate-400">บัญชีที่มีรหัสพร้อมใช้</div>
+                  <div className="text-sm font-bold text-emerald-300">{activePasswordCount} / {users.length}</div>
+                </div>
+                <div className="bg-white/5 rounded-xl px-3 py-2 border border-white/10">
+                  <div className="text-[10px] text-slate-400">รหัสชั่วคราว (ออกในเซสชันนี้)</div>
+                  <div className="text-sm font-bold text-amber-300">{issuedInSessionCount} บัญชี</div>
+                </div>
+                <div className="bg-white/5 rounded-xl px-3 py-2 border border-white/10">
+                  <div className="text-[10px] text-slate-400">รอเปลี่ยนรหัสครั้งแรก</div>
+                  <div className="text-sm font-bold text-sky-300">{pendingFirstChangeCount} บัญชี</div>
+                </div>
+                <div className="bg-white/5 rounded-xl px-3 py-2 border border-white/10">
+                  <div className="text-[10px] text-slate-400">ถูกล็อก / ปิดใช้งานรหัส</div>
+                  <div className="text-sm font-bold text-rose-300">{lockedOrDisabledCount} บัญชี</div>
+                </div>
+              </div>
+            </div>
+
+            {/* Filters Bar */}
+            <div className="px-4 py-3 bg-slate-50 border-y border-slate-200 flex flex-col lg:flex-row gap-3 items-stretch lg:items-center justify-between">
+              <div className="relative flex-1 min-w-0">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  placeholder="ค้นหาชื่อ-นามสกุล, Username, รหัสพนักงาน หรือตำแหน่ง..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className="w-full pl-9 pr-4 py-2 text-xs sm:text-sm bg-white rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <select
+                  value={filterRole}
+                  onChange={(e) => setFilterRole(e.target.value)}
+                  className="px-3 py-2 text-xs sm:text-sm bg-white rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500 text-slate-700"
+                >
+                  <option value="all">ทุกสิทธิ์ / ทุกบทบาท</option>
+                  <option value="ROLE_SUPER_ADMIN">🛡️ Super Admin</option>
+                  <option value="ROLE_ADMIN">👑 ผู้ดูแลระบบ (Admin)</option>
+                  <option value="ROLE_MANAGER">👔 หัวหน้าแผนก (Manager)</option>
+                  <option value="ROLE_EMPLOYEE">💼 พนักงาน (Employee)</option>
+                  <option value="ROLE_VOLUNTEER">🤝 อาสาสมัคร (Volunteer)</option>
+                </select>
+
+                <select
+                  value={filterDepartment}
+                  onChange={(e) => setFilterDepartment(e.target.value)}
+                  className="px-3 py-2 text-xs sm:text-sm bg-white rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500 text-slate-700 max-w-[200px]"
+                >
+                  <option value="all">ทุกกลุ่ม / แผนก</option>
+                  {allDepartments.map((dept) => (
+                    <option key={dept.id} value={dept.id}>
+                      {dept.name}
+                    </option>
+                  ))}
+                </select>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (allManageableSelected) {
+                      setSelectedCredentialUserIds((prev) =>
+                        prev.filter((id) => !manageableFilteredIds.includes(id))
+                      );
+                    } else {
+                      setSelectedCredentialUserIds((prev) =>
+                        Array.from(new Set([...prev, ...manageableFilteredIds]))
+                      );
+                    }
+                  }}
+                  className="px-3 py-2 bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-xl text-xs font-semibold transition cursor-pointer"
+                >
+                  {allManageableSelected ? 'ยกเลิกเลือกทั้งหมด' : `เลือกทั้งหมดที่จัดการได้ (${manageableFilteredIds.length})`}
+                </button>
+              </div>
+            </div>
+
+            {copiedToast && (
+              <div className="m-4 p-3 bg-emerald-600 text-white text-xs rounded-xl shadow-md flex items-center justify-between gap-2 animate-in fade-in">
+                <div className="flex items-center gap-2">
+                  <Check className="w-4 h-4 shrink-0" />
+                  <span>{copiedToast}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCopiedToast(null)}
+                  className="text-emerald-100 hover:text-white text-xs font-bold px-2 py-0.5 cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
+
+            {/* Credentials Directory Table */}
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs sm:text-sm">
+                <thead>
+                  <tr className="bg-slate-100/80 text-slate-600 font-semibold border-b border-slate-200">
+                    <th className="py-3 px-3 w-10 text-center">
+                      <input
+                        type="checkbox"
+                        checked={allManageableSelected}
+                        onChange={() => {
+                          if (allManageableSelected) {
+                            setSelectedCredentialUserIds((prev) =>
+                              prev.filter((id) => !manageableFilteredIds.includes(id))
+                            );
+                          } else {
+                            setSelectedCredentialUserIds((prev) =>
+                              Array.from(new Set([...prev, ...manageableFilteredIds]))
+                            );
+                          }
+                        }}
+                        className="w-4 h-4 rounded border-slate-300 text-indigo-600 cursor-pointer"
+                        title="เลือกบัญชีทั้งหมดที่จัดการได้"
+                      />
+                    </th>
+                    <th className="py-3 px-3">ลำดับ / ชื่อ-นามสกุล</th>
+                    <th className="py-3 px-3">สิทธิ์ & แผนก</th>
+                    <th className="py-3 px-3">ชื่อผู้ใช้งาน (Username)</th>
+                    <th className="py-3 px-3">รหัสผ่าน / สถานะรหัส</th>
+                    <th className="py-3 px-3">เข้าใช้งานล่าสุด</th>
+                    <th className="py-3 px-3 text-center">เครื่องมือจัดการรหัส</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredUsers.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-12 text-center text-slate-400">
+                        ไม่พบข้อมูลบัญชีผู้ใช้งานที่ตรงตามเงื่อนไข
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredUsers.map((user, idx) => {
+                      const canManage = canManageTargetRole(actorRole, user.role);
+                      const isChecked = selectedCredentialUserIds.includes(user.id);
+                      const sessionPw = passwordsMap[user.id];
+                      const isRevealed = Boolean(showPasswordMap[user.id] || revealAllSessionPasswords);
+                      return (
+                        <tr key={user.id} className={`hover:bg-slate-50/80 transition ${isChecked ? 'bg-indigo-50/40' : ''}`}>
+                          <td className="py-3 px-3 text-center">
+                            <input
+                              type="checkbox"
+                              disabled={!canManage}
+                              checked={isChecked}
+                              onChange={(e) => {
+                                if (e.target.checked) {
+                                  setSelectedCredentialUserIds((prev) => [...prev, user.id]);
+                                } else {
+                                  setSelectedCredentialUserIds((prev) => prev.filter((id) => id !== user.id));
+                                }
+                              }}
+                              className="w-4 h-4 rounded border-slate-300 text-indigo-600 disabled:opacity-30 cursor-pointer"
+                              title={canManage ? 'เลือกบัญชีนี้' : 'ไม่มีสิทธิ์แก้ไขบัญชีระดับนี้'}
+                            />
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="flex items-start gap-2">
+                              <span className="text-[11px] font-mono text-slate-400 mt-0.5">{idx + 1}.</span>
+                              <div>
+                                <div className="font-semibold text-slate-900">{user.fullName}</div>
+                                <div className="text-[11px] text-slate-500">
+                                  <span className="font-mono">{user.employeeCode || '-'}</span>
+                                  {user.position ? ` • ${user.position}` : ''}
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="space-y-1">
+                              <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-100 text-slate-800">
+                                {getRoleLabelThai(user.role)}
+                              </span>
+                              <div className="text-[11px] text-slate-600">{user.departmentName}</div>
+                            </div>
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-mono text-xs font-bold text-indigo-700 bg-indigo-50 px-2 py-1 rounded-lg border border-indigo-200">
+                                {user.username}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyUsernameOnly(user)}
+                                className="p-1 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-md transition cursor-pointer"
+                                title="คัดลอก Username"
+                              >
+                                {copiedUsernameId === user.id ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          </td>
+                          <td className="py-3 px-3">
+                            {sessionPw ? (
+                              <div className="space-y-1">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-mono text-xs font-bold px-2 py-1 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                    {isRevealed ? sessionPw : '••••••••'}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setShowPasswordMap((prev) => ({ ...prev, [user.id]: !prev[user.id] }))
+                                    }
+                                    className="p-1 text-slate-500 hover:text-slate-800 rounded cursor-pointer"
+                                    title={isRevealed ? 'ซ่อนรหัสผ่าน' : 'แสดงรหัสผ่าน'}
+                                  >
+                                    {isRevealed ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                                  </button>
+                                </div>
+                                <div className="text-[10px] font-semibold text-emerald-700">
+                                  รหัสชั่วคราวที่ตั้งในเซสชันนี้ {user.password_changed === false ? '(รอผู้ใช้เปลี่ยน)' : ''}
+                                </div>
+                              </div>
+                            ) : user.passwordDisabled ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-orange-50 text-orange-700 border border-orange-200 text-[11px] font-semibold">
+                                <KeyRound className="w-3.5 h-3.5" />
+                                ปิดใช้งานรหัสผ่าน
+                              </span>
+                            ) : user.account_locked ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 text-[11px] font-semibold">
+                                <Lock className="w-3.5 h-3.5" />
+                                ถูกล็อก ({user.login_attempt || 5} ครั้ง)
+                              </span>
+                            ) : (
+                              <div className="space-y-0.5">
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-medium">
+                                  <Lock className="w-3 h-3 text-slate-500" />
+                                  เข้ารหัส Bcrypt-12 ({user.password_changed === false ? 'รอเปลี่ยนแรกเข้า' : 'ตั้งรหัสแล้ว'})
+                                </span>
+                                {user.passwordUpdatedAt && (
+                                  <div className="text-[10px] text-slate-400">
+                                    อัปเดต: {user.passwordUpdatedAt.slice(0, 10)}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 text-[11px] text-slate-600 font-mono">
+                            {user.last_login || user.lastLoginAt
+                              ? String(user.last_login || user.lastLoginAt).replace('T', ' ').slice(0, 16)
+                              : <span className="text-slate-400 font-sans">ยังไม่เคยเข้าใช้</span>}
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="flex items-center justify-center gap-1.5 flex-wrap">
+                              <button
+                                type="button"
+                                disabled={!canManage}
+                                onClick={() => {
+                                  setResetModalUser(user);
+                                  setResetPasswordInput('');
+                                  setResetRequireChange(false);
+                                  setResetError(null);
+                                }}
+                                className="px-2.5 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition disabled:opacity-35 cursor-pointer"
+                                title={canManage ? 'ตั้งหรือสุ่มรหัสผ่านชั่วคราวใหม่' : 'ท่านไม่มีสิทธิ์จัดการบัญชีระดับนี้'}
+                              >
+                                <Key className="w-3 h-3" />
+                                <span>ตั้งรหัสใหม่</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyCredentials(user)}
+                                className="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer"
+                                title="คัดลอก Username และลิงก์สำหรับส่งต่อ"
+                              >
+                                {copiedUserId === user.id ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                                <span>{copiedUserId === user.id ? 'คัดลอกแล้ว' : 'คัดลอก'}</span>
+                              </button>
+                              {onShareUser && (
+                                <button
+                                  type="button"
+                                  onClick={() => onShareUser(user)}
+                                  className="px-2 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer"
+                                  title="เปิด QR & การ์ดข้อมูลส่งต่อผู้ใช้"
+                                >
+                                  <QrCode className="w-3 h-3" />
+                                  <span>QR</span>
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* TAB 2: DEPARTMENTS LIST */}
       {activeTab === 'departments' && (
         <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs p-5 space-y-4">
@@ -1497,6 +2022,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                   >
                     <option value="ROLE_EMPLOYEE">💼 พนักงาน (ROLE_EMPLOYEE)</option>
                     <option value="ROLE_VOLUNTEER">🤝 อาสาสมัคร (ROLE_VOLUNTEER)</option>
+                    <option value="ROLE_MANAGER">👔 หัวหน้าแผนก (ROLE_MANAGER)</option>
                     {actorIsSuperAdmin && (
                       <>
                         <option value="ROLE_ADMIN">👑 ผู้ดูแลระบบ (ROLE_ADMIN)</option>
@@ -1833,7 +2359,7 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                   <Key className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="font-bold text-slate-800 text-sm">รีเซ็ตรหัสผ่านผู้ใช้งาน</h3>
+                  <h3 className="font-bold text-slate-800 text-sm">ตั้ง / รีเซ็ตรหัสผ่านผู้ใช้งาน</h3>
                   <p className="text-[11px] text-slate-500">@{resetModalUser.username} ({resetModalUser.fullName})</p>
                 </div>
               </div>
@@ -1854,19 +2380,37 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                 </div>
               )}
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  กำหนดรหัสผ่านใหม่ *
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    กำหนดรหัสผ่านใหม่ (อย่างน้อย 4 ตัวอักษร) *
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setResetPasswordInput(generateClientTempPassword(8))}
+                    className="text-[11px] font-semibold text-indigo-600 hover:text-indigo-800 cursor-pointer"
+                  >
+                    🎲 สุ่ม 8 หลัก
+                  </button>
+                </div>
                 <input
                   type="text"
                   required
                   value={resetPasswordInput}
                   onChange={(e) => setResetPasswordInput(e.target.value)}
-                  placeholder="เช่น 123456 หรือรหัสผ่านใหม่"
-                  className="w-full text-xs sm:text-sm p-2.5 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                  placeholder="เช่น 123456 หรือกดสุ่ม 8 หลัก"
+                  className="w-full text-xs sm:text-sm p-2.5 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:outline-none font-mono"
                 />
-                <p className="text-[10px] text-slate-500 mt-1">
-                  💡 เมื่อบันทึกแล้ว ผู้ใช้งานจะสามารถนำรหัสผ่านใหม่นี้ไปล็อกอินได้จากทุกเครื่องทุกอุปกรณ์ทันที
+                <label className="flex items-center gap-2 mt-2.5 text-xs text-slate-600 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={resetRequireChange}
+                    onChange={(e) => setResetRequireChange(e.target.checked)}
+                    className="w-4 h-4 rounded border-slate-300 text-indigo-600"
+                  />
+                  <span>บังคับให้ผู้ใช้เปลี่ยนรหัสผ่านเองเมื่อเข้าสู่ระบบครั้งถัดไป</span>
+                </label>
+                <p className="text-[10px] text-slate-500 mt-2">
+                  💡 เมื่อบันทึกแล้ว ระบบจะเข้ารหัสด้วย Bcrypt-12 และแสดงรหัสใหม่ให้คัดลอกส่งต่อในเซสชันนี้ทันที
                 </p>
               </div>
 
@@ -1880,10 +2424,116 @@ export const AdminUserManagement: React.FC<AdminUserManagementProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={isLoading || !resetPasswordInput.trim()}
+                  disabled={isLoading || resetPasswordInput.trim().length < 4}
                   className="w-1/2 py-2 px-3 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition disabled:opacity-50 cursor-pointer shadow-xs"
                 >
                   {isLoading ? 'กำลังบันทึก...' : 'ยืนยันรหัสผ่านใหม่'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: BULK TEMPORARY PASSWORD ISSUANCE */}
+      {isBulkResetOpen && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-5 shadow-2xl animate-in fade-in zoom-in-95">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100 mb-4">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 bg-emerald-50 text-emerald-600 rounded-xl">
+                  <Sparkles className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-800 text-sm">
+                    ออกรหัสผ่านชั่วคราวแบบกลุ่ม ({selectedCredentialUserIds.length} บัญชี)
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    เข้ารหัสด้วย Bcrypt-12 พร้อมแสดงและส่งออก CSV ได้ทันที
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsBulkResetOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-600 rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleBulkResetSubmit} className="space-y-4">
+              {bulkError && (
+                <div className="p-2.5 bg-rose-50 border border-rose-200 text-rose-700 text-xs rounded-xl flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{bulkError}</span>
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <label className="block text-xs font-semibold text-slate-700">เลือกรูปแบบรหัสผ่านชั่วคราว</label>
+                <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 hover:bg-slate-50 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="bulkMode"
+                    checked={bulkMode === 'random'}
+                    onChange={() => setBulkMode('random')}
+                    className="mt-0.5 text-emerald-600"
+                  />
+                  <div>
+                    <div className="text-xs font-bold text-slate-800">สุ่มรหัส 8 หลักเฉพาะบุคคล (ไม่ซ้ำกัน) — แนะนำ</div>
+                    <div className="text-[11px] text-slate-500">ปลอดภัยสูงสุด แต่ละบัญชีจะได้รหัสผ่านชั่วคราวที่ไม่ซ้ำกัน</div>
+                  </div>
+                </label>
+
+                <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 hover:bg-slate-50 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="bulkMode"
+                    checked={bulkMode === 'custom'}
+                    onChange={() => setBulkMode('custom')}
+                    className="mt-0.5 text-emerald-600"
+                  />
+                  <div className="flex-1 space-y-2">
+                    <div className="text-xs font-bold text-slate-800">กำหนดรหัสผ่านชั่วคราวเดียวกันทุกบัญชีที่เลือก</div>
+                    {bulkMode === 'custom' && (
+                      <input
+                        type="text"
+                        required
+                        value={bulkCustomPassword}
+                        onChange={(e) => setBulkCustomPassword(e.target.value)}
+                        placeholder="เช่น 123456 (อย่างน้อย 4 ตัวอักษร)"
+                        className="w-full text-xs p-2 rounded-lg border border-slate-300 font-mono focus:outline-hidden focus:ring-2 focus:ring-emerald-500"
+                      />
+                    )}
+                  </div>
+                </label>
+              </div>
+
+              <label className="flex items-center gap-2 text-xs text-slate-700 bg-amber-50 p-3 rounded-xl border border-amber-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={bulkRequireChange}
+                  onChange={(e) => setBulkRequireChange(e.target.checked)}
+                  className="w-4 h-4 rounded border-amber-400 text-emerald-600"
+                />
+                <span>บังคับให้ผู้ใช้ตั้งรหัสผ่านส่วนตัวใหม่เมื่อเข้าสู่ระบบครั้งแรก</span>
+              </label>
+
+              <div className="flex gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setIsBulkResetOpen(false)}
+                  className="w-1/2 py-2.5 px-3 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl transition cursor-pointer"
+                >
+                  ยกเลิก
+                </button>
+                <button
+                  type="submit"
+                  disabled={isLoading || (bulkMode === 'custom' && bulkCustomPassword.trim().length < 4)}
+                  className="w-1/2 py-2.5 px-3 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl transition disabled:opacity-50 cursor-pointer shadow-xs"
+                >
+                  {isLoading ? 'กำลังออกรหัสผ่าน...' : `ยืนยันออกรหัส (${selectedCredentialUserIds.length} คน)`}
                 </button>
               </div>
             </form>

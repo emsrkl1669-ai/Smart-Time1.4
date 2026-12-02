@@ -434,7 +434,7 @@ export const DatabaseShieldModal: React.FC<DatabaseShieldModalProps> = ({
           </div>
 
           {/* Cloud Firestore Card */}
-          <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-200 space-y-2">
+          <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-200 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Server className="w-4 h-4 text-amber-600" />
@@ -446,9 +446,35 @@ export const DatabaseShieldModal: React.FC<DatabaseShieldModalProps> = ({
                 </span>
               ) : (
                 <span className="text-[10px] bg-emerald-100 text-emerald-800 font-bold px-2 py-0.5 rounded-full">
-                  CONNECTED
+                  {firebaseStatus?.status === 'rules_protected' ? 'RULES PROTECTED • CENTRAL DB' : 'CONNECTED'}
                 </span>
               )}
+            </div>
+            <div className="grid grid-cols-4 gap-2 text-center">
+              <div className="bg-white rounded-xl p-2 border border-slate-200/80">
+                <span className="text-[10px] text-slate-500 block">Reads (Client/Srv)</span>
+                <span className="text-xs font-bold text-slate-800 tabular-nums">
+                  {api.getTelemetry().reads} / {firebaseStatus?.firestoreTelemetry?.reads ?? 0}
+                </span>
+              </div>
+              <div className="bg-white rounded-xl p-2 border border-slate-200/80">
+                <span className="text-[10px] text-slate-500 block">Writes</span>
+                <span className="text-xs font-bold text-slate-800 tabular-nums">
+                  {api.getTelemetry().writes} / {firebaseStatus?.firestoreTelemetry?.writes ?? 0}
+                </span>
+              </div>
+              <div className="bg-white rounded-xl p-2 border border-slate-200/80">
+                <span className="text-[10px] text-slate-500 block">Cache Hits</span>
+                <span className="text-xs font-bold text-emerald-700 tabular-nums">
+                  {api.getTelemetry().cacheHits} ({api.getCacheStats().hitRate}%)
+                </span>
+              </div>
+              <div className="bg-white rounded-xl p-2 border border-slate-200/80">
+                <span className="text-[10px] text-slate-500 block">Errors</span>
+                <span className="text-xs font-bold text-rose-700 tabular-nums">
+                  {api.getTelemetry().errors} / {firebaseStatus?.firestoreTelemetry?.errors ?? 0}
+                </span>
+              </div>
             </div>
             <button
               type="button"

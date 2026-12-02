@@ -26,7 +26,7 @@
         "passwordHash": { "type": "string" },
         "passwordDisabled": { "type": "boolean" },
         "fullName": { "type": "string" },
-        "role": { "type": "string", "enum": ["ROLE_SUPER_ADMIN", "ROLE_ADMIN", "ROLE_EMPLOYEE", "ROLE_VOLUNTEER", "admin", "employee", "volunteer"] },
+        "role": { "type": "string", "enum": ["ROLE_SUPER_ADMIN", "ROLE_ADMIN", "ROLE_MANAGER", "ROLE_EMPLOYEE", "ROLE_VOLUNTEER", "admin", "manager", "user", "employee", "volunteer"] },
         "permissions": { "type": "array", "items": { "type": "string" } },
         "departmentId": { "type": "string" },
         "departmentName": { "type": "string" },
@@ -39,6 +39,7 @@
         "account_locked": { "type": "boolean" },
         "login_attempt": { "type": "number" },
         "password_changed": { "type": "boolean" },
+        "passwordUpdatedAt": { "type": "string" },
         "refresh_token": { "type": "string" },
         "last_login": { "type": "string" },
         "last_logout": { "type": "string" },
@@ -104,7 +105,7 @@
         "clientRecordId": { "type": "string" },
         "userId": { "type": "string" },
         "userName": { "type": "string" },
-        "userRole": { "type": "string", "enum": ["ROLE_SUPER_ADMIN", "ROLE_ADMIN", "ROLE_EMPLOYEE", "ROLE_VOLUNTEER", "admin", "employee", "volunteer"] },
+        "userRole": { "type": "string", "enum": ["ROLE_SUPER_ADMIN", "ROLE_ADMIN", "ROLE_MANAGER", "ROLE_EMPLOYEE", "ROLE_VOLUNTEER", "admin", "manager", "user", "employee", "volunteer"] },
         "departmentId": { "type": "string" },
         "departmentName": { "type": "string" },
         "type": { "type": "string", "enum": ["check_in", "check_out"] },
@@ -210,12 +211,49 @@
         "jsonBackup": { "type": "string" }
       },
       "required": ["id", "title", "createdAt"]
+    },
+    "SystemBackup": {
+      "title": "SystemBackup",
+      "description": "Scheduled daily (00:00 GMT+7) and manual backup metadata stored in Cloud Firestore system_backup collection (>= 365 days retention)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "type": { "type": "string", "enum": ["daily", "manual", "snapshot"] },
+        "createdAt": { "type": "string" },
+        "thaiDate": { "type": "string" },
+        "projectId": { "type": "string" },
+        "databaseId": { "type": "string" },
+        "totalBytes": { "type": "number" },
+        "chunkCount": { "type": "number" }
+      },
+      "required": ["id", "type", "createdAt"]
+    },
+    "SyncMeta": {
+      "title": "SyncMeta",
+      "description": "Lightweight real-time sync version document minimizing Firestore read quota",
+      "type": "object",
+      "properties": {
+        "version": { "type": "number" },
+        "lastModified": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["version", "updatedAt"]
+    },
+    "HealthProbe": {
+      "title": "HealthProbe",
+      "description": "Lightweight health connectivity document",
+      "type": "object",
+      "properties": {
+        "status": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["status"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/User" },
-      "description": "Collection of all system users (staff, volunteers, admins)"
+      "description": "Collection of all system users (staff, volunteers, managers, admins)"
     },
     "/departments/{departmentId}": {
       "schema": { "$ref": "#/entities/Department" },
@@ -244,6 +282,22 @@
     "/backups/{backupId}": {
       "schema": { "$ref": "#/entities/BackupSnapshot" },
       "description": "Permanent JSON backup snapshots stored in Cloud Firestore"
+    },
+    "/backups/{backupId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/BackupSnapshot" },
+      "description": "Chunked payload pieces for large database backups"
+    },
+    "/system_backup/{backupId}": {
+      "schema": { "$ref": "#/entities/SystemBackup" },
+      "description": "Daily (00:00 GMT+7) and manual backup manifest index (>= 365 days retention)"
+    },
+    "/_meta/{metaId}": {
+      "schema": { "$ref": "#/entities/SyncMeta" },
+      "description": "Lightweight metadata version tracker for quota-efficient sync"
+    },
+    "/_health/{docId}": {
+      "schema": { "$ref": "#/entities/HealthProbe" },
+      "description": "Read-only connection probe document"
     }
   }
 }

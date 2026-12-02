@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Department, User, UserDocument, isAdminRole, isSuperAdminRole, isEmployeeRole, isVolunteerRole, normalizeRole, getRoleLabelThai } from '../types';
+import { Department, User, UserDocument, isAdminRole, isSuperAdminRole, isManagerRole, isEmployeeRole, isVolunteerRole, normalizeRole, getRoleLabelThai } from '../types';
 import { exportPersonnelToExcel } from '../utils/export';
 import { api } from '../services/api';
 import {
@@ -293,6 +293,7 @@ export const AdminPersonnelDirectory: React.FC<AdminPersonnelDirectoryProps> = (
             <option value="all">ทุกประเภทผู้ใช้</option>
             <option value="ROLE_EMPLOYEE">พนักงาน / เจ้าหน้าที่</option>
             <option value="ROLE_VOLUNTEER">อาสาสมัคร</option>
+            <option value="ROLE_MANAGER">หัวหน้าแผนก (Manager)</option>
             <option value="ROLE_ADMIN">ผู้ดูแลระบบ (Admin)</option>
             <option value="ROLE_SUPER_ADMIN">Super Admin</option>
           </select>
@@ -410,6 +411,8 @@ export const AdminPersonnelDirectory: React.FC<AdminPersonnelDirectoryProps> = (
                                 ? 'bg-purple-100 text-purple-800'
                                 : isAdminRole(u.role)
                                 ? 'bg-amber-100 text-amber-800'
+                                : isManagerRole(u.role)
+                                ? 'bg-sky-100 text-sky-800'
                                 : isVolunteerRole(u.role)
                                 ? 'bg-emerald-100 text-emerald-800'
                                 : 'bg-indigo-100 text-indigo-800'

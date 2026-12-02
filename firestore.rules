@@ -1,8 +1,299 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    // Pillar 1 / Safety Net: Default deny all unmatched paths
     match /{document=**} {
-      allow read, write: if true;
+      allow read, write: if false;
+    }
+
+    // ================= HELPER PRIMITIVES =================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.uid is string;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['ROLE_SUPER_ADMIN', 'ROLE_ADMIN', 'admin']
+        )
+      );
+    }
+
+    function isManagerOfDepartment(deptId) {
+      return isVerifiedUser() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['ROLE_MANAGER', 'manager'] &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.departmentId == deptId;
+    }
+
+    // ================= VALIDATION BLUEPRINTS =================
+    function isValidUser(data) {
+      return data.keys().hasAll(['id', 'username', 'fullName', 'role', 'departmentId', 'departmentName']) &&
+        data.keys().hasOnly([
+          'id', 'username', 'password', 'passwordHash', 'passwordDisabled', 'fullName', 'role',
+          'permissions', 'departmentId', 'departmentName', 'position', 'employeeCode', 'phoneNumber',
+          'profileImage', 'assignedLocationId', 'assignedLocationName', 'status', 'is_active',
+          'account_locked', 'login_attempt', 'password_changed', 'passwordUpdatedAt', 'refresh_token', 'last_login',
+          'last_logout', 'startDate', 'membershipExpiryDate', 'documents', 'lastLoginAt',
+          'lastLoginIp', 'lastLoginDevice', 'createdAt', 'created_at', 'updatedAt', 'updated_at'
+        ]) &&
+        isValidId(data.id) &&
+        data.username is string && data.username.size() >= 1 && data.username.size() <= 100 &&
+        data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 160 &&
+        data.role in ['ROLE_SUPER_ADMIN', 'ROLE_ADMIN', 'ROLE_MANAGER', 'ROLE_EMPLOYEE', 'ROLE_VOLUNTEER', 'admin', 'manager', 'user', 'employee', 'volunteer'] &&
+        data.departmentId is string && data.departmentId.size() <= 128 &&
+        data.departmentName is string && data.departmentName.size() <= 160 &&
+        (!('permissions' in data) || (data.permissions is list && data.permissions.size() <= 20 && (data.permissions.size() == 0 || data.permissions[0] is string))) &&
+        (!('documents' in data) || (data.documents is list && data.documents.size() <= 15 && (data.documents.size() == 0 || data.documents[0] is map))) &&
+        (!('position' in data) || (data.position is string && data.position.size() <= 160)) &&
+        (!('employeeCode' in data) || (data.employeeCode is string && data.employeeCode.size() <= 64)) &&
+        (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber.size() <= 32)) &&
+        (!('passwordUpdatedAt' in data) || (data.passwordUpdatedAt is string && data.passwordUpdatedAt.size() <= 64)) &&
+        (!('status' in data) || data.status in ['active', 'inactive']);
+    }
+
+    function isValidDepartment(data) {
+      return data.keys().hasAll(['id', 'name', 'code']) &&
+        data.keys().hasOnly([
+          'id', 'name', 'code', 'color', 'description', 'lineNotifyToken',
+          'notifyOnCheckIn', 'notifyOnCheckOut', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        data.code is string && data.code.size() >= 1 && data.code.size() <= 32 &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 500));
+    }
+
+    function isValidLocation(data) {
+      return data.keys().hasAll(['id', 'name', 'latitude', 'longitude', 'radiusMeters']) &&
+        data.keys().hasOnly([
+          'id', 'name', 'address', 'latitude', 'longitude', 'radiusMeters',
+          'responsibleDepartmentId', 'responsibleDepartmentName', 'isActive', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        data.latitude is number && data.longitude is number &&
+        data.radiusMeters is number && data.radiusMeters >= 10 && data.radiusMeters <= 50000;
+    }
+
+    function isValidAttendance(data) {
+      return data.keys().hasAll(['id', 'userId', 'userName', 'type', 'timestamp', 'date', 'time']) &&
+        data.keys().hasOnly([
+          'id', 'clientRecordId', 'userId', 'userName', 'userRole', 'departmentId', 'departmentName',
+          'type', 'timestamp', 'date', 'time', 'photo', 'latitude', 'longitude', 'accuracy',
+          'locationName', 'address', 'workLocationId', 'workLocationName', 'isWithinGeofence',
+          'distanceFromLocationMeters', 'deviceOs', 'deviceInfo', 'userAgent', 'ipAddress',
+          'qrVerificationCode', 'note', 'isOfflineRecord', 'lineNotificationStatus',
+          'lineTargetDepartment', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.userId) &&
+        data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 160 &&
+        data.type in ['check_in', 'check_out'] &&
+        data.timestamp is string && data.timestamp.size() <= 64 &&
+        data.date is string && data.date.size() <= 16 &&
+        data.time is string && data.time.size() <= 16 &&
+        (!('note' in data) || (data.note is string && data.note.size() <= 1000)) &&
+        (!('locationName' in data) || (data.locationName is string && data.locationName.size() <= 200)) &&
+        (!('address' in data) || (data.address is string && data.address.size() <= 400)) &&
+        (!('photo' in data) || (data.photo is string && data.photo.size() <= 900000));
+    }
+
+    function isValidSettings(data) {
+      return data.keys().hasAll(['companyName']) &&
+        data.keys().hasOnly([
+          'id', 'appName', 'organizationName', 'companyName', 'defaultLineToken',
+          'enableLineNotifications', 'standardCheckInTime', 'standardCheckOutTime',
+          'allowOfflineCheckIn', 'requirePhoto', 'requirePhotoOnCheckIn', 'requireGeofence',
+          'requireLocationOnCheckIn', 'enforceLocationGeofence', 'defaultGeofenceRadiusMeters',
+          'lineChannelAccessToken', 'allowOfflineMode', 'updatedAt'
+        ]) &&
+        data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 200;
+    }
+
+    function isValidLineLog(data) {
+      return data.keys().hasAll(['id', 'recordId', 'userName', 'type', 'timestamp', 'status']) &&
+        data.keys().hasOnly([
+          'id', 'departmentId', 'departmentName', 'recordId', 'userName',
+          'type', 'timestamp', 'status', 'responseDetails'
+        ]) &&
+        isValidId(data.id) &&
+        data.userName is string && data.userName.size() <= 160 &&
+        data.status is string && data.status.size() <= 64;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['id', 'timestamp', 'action', 'status']) &&
+        data.keys().hasOnly([
+          'id', 'timestamp', 'action', 'userId', 'username', 'actorName', 'role',
+          'targetId', 'targetName', 'ipAddress', 'userAgent', 'device', 'status', 'reason', 'details'
+        ]) &&
+        isValidId(data.id) &&
+        data.timestamp is string && data.timestamp.size() <= 64 &&
+        data.action is string && data.action.size() <= 64 &&
+        data.status in ['success', 'failure'] &&
+        (!('details' in data) || (data.details is string && data.details.size() <= 1000));
+    }
+
+    function isValidBackupDoc(data) {
+      return data.keys().hasAll(['id', 'createdAt']) &&
+        data.keys().hasOnly([
+          'id', 'title', 'type', 'thaiDate', 'projectId', 'databaseId', 'createdAt',
+          'totalBytes', 'chunkCount', 'counts', 'totalUsers', 'totalLocations',
+          'totalDepartments', 'totalAttendance', 'isChunked', 'totalChunks', 'jsonBackup'
+        ]) &&
+        isValidId(data.id) &&
+        data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    function isValidBackupChunk(data) {
+      return data.keys().hasAll(['index', 'totalChunks', 'data', 'createdAt']) &&
+        data.keys().hasOnly(['index', 'totalChunks', 'data', 'createdAt']) &&
+        data.index is number && data.totalChunks is number &&
+        data.data is string && data.data.size() <= 700000 &&
+        data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    function isValidSyncMeta(data) {
+      return data.keys().hasAll(['version', 'updatedAt']) &&
+        data.keys().hasOnly(['version', 'lastModified', 'counts', 'updatedAt']) &&
+        data.version is number &&
+        data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    // ================= COLLECTIONS =================
+
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && isOwner(adminId);
+      allow list, write: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin() || isManagerOfDepartment(existing().departmentId));
+      allow list: if isSignedIn() && existing().id == request.auth.uid;
+      allow create: if isVerifiedUser() && isValidId(userId) && isValidUser(incoming()) && (
+        isAdmin() || (isOwner(userId) && incoming().id == request.auth.uid && incoming().role == 'ROLE_EMPLOYEE')
+      );
+      allow update: if isVerifiedUser() && isValidId(userId) && isValidUser(incoming()) && (
+        isAdmin() || (
+          isOwner(userId) &&
+          incoming().id == existing().id &&
+          incoming().role == existing().role &&
+          incoming().departmentId == existing().departmentId &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'fullName', 'phoneNumber', 'position', 'documents', 'passwordHash',
+            'password_changed', 'passwordUpdatedAt', 'updatedAt', 'updated_at'
+          ])
+        )
+      );
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    match /departments/{departmentId} {
+      allow get: if isSignedIn() && isValidId(departmentId);
+      allow list: if isSignedIn() && existing().id is string;
+      allow create, update: if isAdmin() && isValidId(departmentId) && isValidDepartment(incoming());
+      allow delete: if isAdmin() && isValidId(departmentId);
+    }
+
+    match /locations/{locationId} {
+      allow get: if isSignedIn() && isValidId(locationId);
+      allow list: if isSignedIn() && existing().id is string;
+      allow create, update: if isAdmin() && isValidId(locationId) && isValidLocation(incoming());
+      allow delete: if isAdmin() && isValidId(locationId);
+    }
+
+    match /attendance/{attendanceId} {
+      allow get: if isValidId(attendanceId) && (
+        isAdmin() ||
+        isManagerOfDepartment(existing().departmentId) ||
+        (isSignedIn() && existing().userId == request.auth.uid)
+      );
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isVerifiedUser() && isValidId(attendanceId) && isValidAttendance(incoming()) && (
+        isAdmin() ||
+        (incoming().userId == request.auth.uid && exists(/databases/$(database)/documents/users/$(request.auth.uid)))
+      );
+      allow update: if isVerifiedUser() && isValidId(attendanceId) && isValidAttendance(incoming()) && isAdmin();
+      allow delete: if isValidId(attendanceId) && isAdmin();
+    }
+
+    match /settings/{settingsId} {
+      allow get: if isSignedIn() && isValidId(settingsId);
+      allow list: if false;
+      allow create, update: if isAdmin() && isValidId(settingsId) && isValidSettings(incoming());
+      allow delete: if false;
+    }
+
+    match /lineLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if false;
+      allow create, update: if isAdmin() && isValidId(logId) && isValidLineLog(incoming());
+      allow delete: if isAdmin() && isValidId(logId);
+    }
+
+    match /audit_logs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isVerifiedUser() && isValidId(logId) && isValidAuditLog(incoming()) && (
+        isAdmin() || incoming().userId == request.auth.uid
+      );
+      allow update, delete: if false;
+    }
+
+    match /backups/{backupId} {
+      allow get: if isValidId(backupId) && isAdmin();
+      allow list: if false;
+      allow create, update: if isAdmin() && isValidId(backupId) && isValidBackupDoc(incoming());
+      allow delete: if isAdmin() && isValidId(backupId);
+
+      match /chunks/{chunkId} {
+        allow get: if isValidId(backupId) && isValidId(chunkId) && isAdmin();
+        allow list: if false;
+        allow create, update: if isAdmin() && isValidId(backupId) && isValidId(chunkId) && isValidBackupChunk(incoming());
+        allow delete: if isAdmin() && isValidId(backupId) && isValidId(chunkId);
+      }
+    }
+
+    match /system_backup/{backupId} {
+      allow get: if isValidId(backupId) && isAdmin();
+      allow list: if false;
+      allow create, update: if isAdmin() && isValidId(backupId) && isValidBackupDoc(incoming());
+      allow delete: if isAdmin() && isValidId(backupId);
+    }
+
+    match /_meta/{metaId} {
+      allow get: if isSignedIn() && isValidId(metaId);
+      allow list: if false;
+      allow create, update: if isAdmin() && isValidId(metaId) && isValidSyncMeta(incoming());
+      allow delete: if false;
+    }
+
+    match /_health/{docId} {
+      allow get: if isSignedIn() && isValidId(docId);
+      allow list, write: if false;
     }
   }
 }

@@ -4,9 +4,31 @@
  */
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { User, Department, AttendanceRecord, SystemSettings, WorkLocation, isAdminRole, isVolunteerRole } from './types';
-import { api, getOfflineQueue, isOnline, subscribeToLocalMutations } from './services/api';
-import { testFirestoreConnection, subscribeToFirestoreRealtimeSync } from './services/firebase';
+import {
+  User,
+  Department,
+  AttendanceRecord,
+  SystemSettings,
+  WorkLocation,
+  isAdminRole,
+  isManagerRole,
+  isManagerOrAdminRole,
+  isVolunteerRole,
+} from './types';
+import {
+  api,
+  getOfflineQueue,
+  isOnline,
+  subscribeToLocalMutations,
+  testFirestoreConnection,
+  subscribeToFirestoreRealtimeSync,
+  subscribeStatusMonitor,
+  subscribeTelemetry,
+  getStatusSnapshot,
+  getTelemetrySnapshot,
+  type StatusMonitorSnapshot,
+  type TelemetrySnapshot,
+} from './services/api';
 import { useAuth } from './context/AuthContext';
 import { LoginModal } from './components/LoginModal';
 import { Navbar, DeviceMode } from './components/Navbar';
@@ -49,6 +71,7 @@ import {
   KeyRound,
   Lock,
   AlertCircle,
+  RefreshCw,
 } from 'lucide-react';
 
 export default function App() {
@@ -58,10 +81,12 @@ export default function App() {
   const [locations, setLocations] = useState<WorkLocation[]>([]);
   const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
   const [settings, setSettings] = useState<SystemSettings | null>(null);
+  const [statusMonitor, setStatusMonitor] = useState<StatusMonitorSnapshot>(() => getStatusSnapshot());
+  const [telemetry, setTelemetry] = useState<TelemetrySnapshot>(() => getTelemetrySnapshot());
 
   // UI state
   const [adminTab, setAdminTab] = useState<
-    'overview' | 'checkin' | 'attendance' | 'personnel' | 'locations' | 'map' | 'users' | 'reports' | 'line' | 'audit'
+    'overview' | 'checkin' | 'attendance' | 'personnel' | 'locations' | 'map' | 'users' | 'reports' | 'line' | 'audit' | 'profile'
   >('overview');
   const [userSubTab, setUserSubTab] = useState<'checkin' | 'profile'>('checkin');
   const [deviceMode, setDeviceMode] = useState<DeviceMode>('desktop');
@@ -80,21 +105,49 @@ export default function App() {
   const [initialPasswordConfirm, setInitialPasswordConfirm] = useState('');
   const [initialPasswordError, setInitialPasswordError] = useState<string | null>(null);
   const [isChangingInitialPassword, setIsChangingInitialPassword] = useState(false);
+  // In-memory ONLY for temporary passwords issued/created by Admin during active session (cleared on logout/refresh)
+  const [sessionPasswords, setSessionPasswords] = useState<Record<string, string>>({});
+  const handlePasswordIssued = useCallback((entries: Record<string, string>) => {
+    setSessionPasswords((prev) => ({ ...prev, ...entries }));
+  }, []);
+  const handlePasswordRemoved = useCallback((userId: string) => {
+    setSessionPasswords((prev) => {
+      if (!(userId in prev)) return prev;
+      const next = { ...prev };
+      delete next[userId];
+      return next;
+    });
+  }, []);
   const lastKnownDbVersion = useRef<number>(0);
   const currentUserRef = useRef<User | null>(null);
   currentUserRef.current = currentUser;
 
-  const loadAllData = useCallback(async () => {
+  useEffect(() => {
+    const unsubStatus = subscribeStatusMonitor(setStatusMonitor);
+    const unsubTel = subscribeTelemetry(setTelemetry);
+    return () => {
+      unsubStatus();
+      unsubTel();
+    };
+  }, []);
+
+  const loadAllData = useCallback(async (forceRefresh: boolean = false) => {
     const activeUser = currentUserRef.current;
     if (!activeUser) return;
 
     try {
+      const attendanceQuery = isAdminRole(activeUser.role)
+        ? { forceRefresh }
+        : isManagerRole(activeUser.role)
+        ? { departmentId: activeUser.departmentId, forceRefresh }
+        : { userId: activeUser.id, forceRefresh };
+
       const [u, d, l, a, s] = await Promise.all([
-        api.getUsers(),
-        api.getDepartments(),
-        api.getLocations(),
-        api.getAttendance(isAdminRole(activeUser.role) ? undefined : { userId: activeUser.id }),
-        api.getSettings(),
+        api.getUsers({ forceRefresh }),
+        api.getDepartments({ forceRefresh }),
+        api.getLocations({ forceRefresh }),
+        api.getAttendance(attendanceQuery),
+        api.getSettings({ forceRefresh }),
       ]);
       setUsers(u);
       setDepartments(d);
@@ -140,7 +193,7 @@ export default function App() {
       setTimeout(() => setSyncToast(null), 4000);
       const remaining = await getOfflineQueue();
       setOfflineQueueCount(remaining.length);
-      await loadAllData();
+      await loadAllData(true);
     } catch (e: any) {
       console.error('Sync failed', e);
     } finally {
@@ -161,7 +214,7 @@ export default function App() {
       api.syncServerTime().catch(() => {});
       if (currentUserRef.current) {
         handleSyncOffline();
-        loadAllData();
+        loadAllData(true);
       }
     };
     const handleOffline = () => {
@@ -183,6 +236,7 @@ export default function App() {
     if (!currentUser) {
       setUsers([]);
       setAttendance([]);
+      setSessionPasswords({});
       return;
     }
 
@@ -198,7 +252,7 @@ export default function App() {
           if (cancelled) return;
           const remaining = await getOfflineQueue();
           setOfflineQueueCount(remaining.length);
-          loadAllData();
+          loadAllData(true);
           if (res.syncedCount > 0) {
             setSyncToast(`กู้คืนและซิงค์ข้อมูลลงเวลาที่ค้างไว้ ${res.syncedCount} รายการเข้าฐานข้อมูลกลางเรียบร้อยแล้ว`);
             setTimeout(() => setSyncToast(null), 4000);
@@ -209,15 +263,9 @@ export default function App() {
       }
     })();
 
-    loadAllData();
+    loadAllData(false);
 
-    testFirestoreConnection()
-      .then((res) => {
-        if (res.success && import.meta.env.DEV) {
-          console.log('☁️ Cloud Firestore connected successfully.');
-        }
-      })
-      .catch(() => {});
+    testFirestoreConnection().catch(() => {});
 
     const pollSync = async () => {
       if (!currentUserRef.current) return;
@@ -229,19 +277,20 @@ export default function App() {
               lastKnownDbVersion.current = syncStatus.version;
             } else if (syncStatus.version !== lastKnownDbVersion.current) {
               lastKnownDbVersion.current = syncStatus.version;
-              await loadAllData();
+              await loadAllData(true);
             }
           }
         } catch {}
       }
     };
 
-    const dbPollTimer = setInterval(pollSync, 15000);
+    // 60s lightweight sync metadata check (respects 5-min read cache)
+    const dbPollTimer = setInterval(pollSync, 60000);
     const unsubscribeMutations = subscribeToLocalMutations(() => {
-      loadAllData();
+      loadAllData(true);
     });
     const unsubscribeRealtime = subscribeToFirestoreRealtimeSync(() => {
-      loadAllData();
+      loadAllData(true);
     });
 
     let lastFocusCheckMs = 0;
@@ -255,7 +304,7 @@ export default function App() {
       }
 
       const nowMs = Date.now();
-      if (nowMs - lastFocusCheckMs < 15000) return;
+      if (nowMs - lastFocusCheckMs < 30000) return;
       lastFocusCheckMs = nowMs;
       pollSync();
     };
@@ -284,7 +333,7 @@ export default function App() {
         const syncRes = await api.syncOfflineData();
         syncedCount = syncRes.syncedCount;
       }
-      await loadAllData();
+      await loadAllData(true);
       const feedbackMsg =
         syncedCount > 0
           ? `ซิงค์ข้อมูลออฟไลน์ ${syncedCount} รายการ และบันทึกข้อมูลเข้าฐานข้อมูลกลางเรียบร้อยแล้ว`
@@ -301,7 +350,7 @@ export default function App() {
   };
 
   const handleLoginSuccess = (user: User) => {
-    if (isAdminRole(user.role)) {
+    if (isManagerOrAdminRole(user.role)) {
       setAdminTab('overview');
     } else {
       setAdminTab('checkin');
@@ -332,6 +381,8 @@ export default function App() {
   }
 
   const isAdmin = isAdminRole(currentUser.role);
+  const isManager = isManagerRole(currentUser.role);
+  const isManagerOrAdmin = isManagerOrAdminRole(currentUser.role);
   const mustChangeInitialPassword = currentUser.password_changed === false;
   const userAttendanceRecords = attendance.filter((r) => r.userId === currentUser.id);
 
@@ -356,7 +407,7 @@ export default function App() {
       setInitialPasswordConfirm('');
       setSyncToast('ตั้งรหัสผ่านส่วนตัวเรียบร้อยแล้ว สามารถใช้งานระบบได้ทันที');
       setTimeout(() => setSyncToast(null), 4000);
-      loadAllData();
+      loadAllData(true);
     } catch (err: any) {
       setInitialPasswordError(err?.message || 'ไม่สามารถเปลี่ยนรหัสผ่านได้');
     } finally {
@@ -370,9 +421,49 @@ export default function App() {
 
   const mainContent = (
     <div className="space-y-4 sm:space-y-5 w-full min-w-0 flex-1 flex flex-col">
+      {/* Live Connection & Failover Status Monitor Strip (shown when active transition or fallback/error) */}
+      {(statusMonitor.state === 'connecting' ||
+        statusMonitor.state === 'reading' ||
+        statusMonitor.state === 'retrying' ||
+        statusMonitor.state === 'api_fallback' ||
+        statusMonitor.state === 'error') && (
+        <div
+          className={`px-3.5 sm:px-4 py-2 rounded-2xl border flex flex-wrap items-center justify-between gap-2 text-xs font-semibold ${
+            statusMonitor.state === 'error'
+              ? 'bg-rose-50 text-rose-800 border-rose-200'
+              : statusMonitor.state === 'retrying'
+              ? 'bg-amber-50 text-amber-800 border-amber-200'
+              : statusMonitor.state === 'api_fallback'
+              ? 'bg-sky-50 text-sky-800 border-sky-200'
+              : 'bg-indigo-50 text-indigo-800 border-indigo-200'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <RefreshCw
+              className={`w-3.5 h-3.5 shrink-0 ${
+                statusMonitor.state === 'connecting' ||
+                statusMonitor.state === 'reading' ||
+                statusMonitor.state === 'retrying'
+                  ? 'animate-spin'
+                  : ''
+              }`}
+            />
+            <span>{statusMonitor.label}</span>
+            {statusMonitor.detail && (
+              <span className="font-normal opacity-80 truncate hidden sm:inline">• {statusMonitor.detail}</span>
+            )}
+          </div>
+          {statusMonitor.retryAttempt > 0 && (
+            <span className="font-mono text-[11px] shrink-0">
+              ครั้งที่ {statusMonitor.retryAttempt}/{statusMonitor.maxRetries}
+            </span>
+          )}
+        </div>
+      )}
+
       {/* Offline Alert & Pending Queue Toast */}
       {(!networkOnline || offlineQueueCount > 0) && (
-        <div className="bg-amber-500 text-white px-3.5 sm:px-4 py-2.5 rounded-2xl shadow-md flex flex-wrap items-center justify-between gap-2.5 text-xs sm:text-sm animate-pulse">
+        <div className="bg-amber-500 text-white px-3.5 sm:px-4 py-2.5 rounded-2xl shadow-md flex flex-wrap items-center justify-between gap-2.5 text-xs sm:text-sm">
           <div className="flex items-center gap-2 min-w-0">
             <WifiOff className="w-4 h-4 shrink-0" />
             <span className="break-words">
@@ -401,8 +492,8 @@ export default function App() {
         </div>
       )}
 
-      {/* ADMIN NAVIGATION TABS */}
-      {isAdmin && (
+      {/* ADMIN & MANAGER NAVIGATION TABS */}
+      {isManagerOrAdmin && (
         <div className="bg-white rounded-2xl p-1.5 sm:p-2 border border-slate-200 shadow-xs overflow-x-auto max-w-full">
           <div className="flex items-center gap-1 sm:gap-1.5 min-w-max">
             <button
@@ -415,7 +506,7 @@ export default function App() {
               }`}
             >
               <LayoutDashboard className="w-4 h-4" />
-              <span>ภาพรวมระบบ (Overview)</span>
+              <span>{isManager ? 'ภาพรวมแผนก (Overview)' : 'ภาพรวมระบบ (Overview)'}</span>
             </button>
 
             <button
@@ -441,7 +532,7 @@ export default function App() {
               }`}
             >
               <ClipboardList className="w-4 h-4" />
-              <span>รายการลงเวลาทั้งหมด</span>
+              <span>{isManager ? 'รายการลงเวลาในแผนก' : 'รายการลงเวลาทั้งหมด'}</span>
             </button>
 
             <button
@@ -454,21 +545,23 @@ export default function App() {
               }`}
             >
               <UserCheck className="w-4 h-4" />
-              <span>บุคลากรทั้งหมด</span>
+              <span>{isManager ? 'บุคลากรในแผนก' : 'บุคลากรทั้งหมด'}</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => setAdminTab('locations')}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
-                adminTab === 'locations'
-                  ? 'bg-indigo-600 text-white shadow-xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              <Compass className="w-4 h-4" />
-              <span>กำหนดจุดปฏิบัติงาน (Locations)</span>
-            </button>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => setAdminTab('locations')}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
+                  adminTab === 'locations'
+                    ? 'bg-indigo-600 text-white shadow-xs'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <Compass className="w-4 h-4" />
+                <span>กำหนดจุดปฏิบัติงาน (Locations)</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -483,18 +576,20 @@ export default function App() {
               <span>แผนที่พิกัดรวม (Live Map)</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => setAdminTab('users')}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
-                adminTab === 'users'
-                  ? 'bg-indigo-600 text-white shadow-xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              <Users className="w-4 h-4" />
-              <span>จัดการบุคลากร & แผนก</span>
-            </button>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => setAdminTab('users')}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
+                  adminTab === 'users'
+                    ? 'bg-indigo-600 text-white shadow-xs'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <Users className="w-4 h-4" />
+                <span>จัดการบุคลากร & แผนก</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -509,44 +604,69 @@ export default function App() {
               <span>ดึงรายงาน Excel / PDF</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => setAdminTab('line')}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
-                adminTab === 'line'
-                  ? 'bg-indigo-600 text-white shadow-xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              <Bell className="w-4 h-4" />
-              <span>ตั้งค่า LINE Notify</span>
-            </button>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => setAdminTab('line')}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
+                  adminTab === 'line'
+                    ? 'bg-indigo-600 text-white shadow-xs'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <Bell className="w-4 h-4" />
+                <span>ตั้งค่า LINE Notify</span>
+              </button>
+            )}
+
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => setAdminTab('audit')}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
+                  adminTab === 'audit'
+                    ? 'bg-indigo-600 text-white shadow-xs'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <FileSearch className="w-4 h-4" />
+                <span>Audit Log</span>
+              </button>
+            )}
 
             <button
               type="button"
-              onClick={() => setAdminTab('audit')}
+              onClick={() => setAdminTab('profile')}
               className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
-                adminTab === 'audit'
+                adminTab === 'profile'
                   ? 'bg-indigo-600 text-white shadow-xs'
                   : 'text-slate-600 hover:bg-slate-100'
               }`}
             >
-              <FileSearch className="w-4 h-4" />
-              <span>Audit Log</span>
+              <UserCog className="w-4 h-4" />
+              <span>ข้อมูลส่วนตัว</span>
             </button>
           </div>
         </div>
       )}
 
       {/* VIEWS RENDERING */}
-      {isAdmin ? (
+      {isManagerOrAdmin ? (
         <>
           {adminTab === 'overview' && (
             <AdminOverview
               users={users}
-              departments={departments}
+              departments={isManager ? departments.filter((d) => d.id === currentUser.departmentId) : departments}
               records={attendance}
               settings={settings}
+              isManager={isManager}
+              departmentName={currentUser.departmentName}
+              telemetry={telemetry}
+              statusMonitor={statusMonitor}
+              onRefreshTelemetry={() => void loadAllData(true)}
+              onTestFirestore={async () => {
+                await testFirestoreConnection({ forceProbe: true });
+              }}
               onNavigateTab={(tab) => setAdminTab(tab)}
             />
           )}
@@ -557,7 +677,7 @@ export default function App() {
                 currentUser={currentUser}
                 workLocations={locations}
                 enforceGeofence={Boolean(settings?.enforceLocationGeofence)}
-                onAttendanceSuccess={loadAllData}
+                onAttendanceSuccess={() => void loadAllData(true)}
               />
               <UserAttendanceHistory records={userAttendanceRecords} />
             </div>
@@ -569,7 +689,7 @@ export default function App() {
               departments={departments}
               users={users}
               workLocations={locations}
-              onRefresh={loadAllData}
+              onRefresh={() => void loadAllData(true)}
             />
           )}
 
@@ -577,28 +697,31 @@ export default function App() {
             <AdminPersonnelDirectory
               users={users}
               departments={departments}
-              onRefresh={loadAllData}
-              onJumpToManageUsers={() => setAdminTab('users')}
+              onRefresh={() => void loadAllData(true)}
+              onJumpToManageUsers={isAdmin ? () => setAdminTab('users') : undefined}
             />
           )}
 
-          {adminTab === 'locations' && (
+          {isAdmin && adminTab === 'locations' && (
             <AdminLocationManagement
               locations={locations}
               departments={departments}
-              onRefresh={loadAllData}
+              onRefresh={() => void loadAllData(true)}
             />
           )}
 
           {adminTab === 'map' && <AdminMapViewer records={attendance} locations={locations} />}
 
-          {adminTab === 'users' && (
+          {isAdmin && adminTab === 'users' && (
             <AdminUserManagement
               currentUser={currentUser}
               users={users}
               departments={departments}
               locations={locations}
-              onRefresh={loadAllData}
+              sessionPasswords={sessionPasswords}
+              onPasswordIssued={handlePasswordIssued}
+              onPasswordRemoved={handlePasswordRemoved}
+              onRefresh={() => void loadAllData(true)}
               onShareUser={(target) => {
                 setShareTargetUser(target);
                 setShareInitialTab('credentials');
@@ -611,7 +734,7 @@ export default function App() {
             <AdminExportReports records={attendance} departments={departments} />
           )}
 
-          {adminTab === 'line' && (
+          {isAdmin && adminTab === 'line' && (
             <AdminLineSettings
               settings={
                 settings || {
@@ -626,11 +749,21 @@ export default function App() {
                 }
               }
               departments={departments}
-              onRefresh={loadAllData}
+              onRefresh={() => void loadAllData(true)}
             />
           )}
 
-          {adminTab === 'audit' && <AdminAuditLogs />}
+          {isAdmin && adminTab === 'audit' && <AdminAuditLogs />}
+
+          {adminTab === 'profile' && (
+            <UserProfilePanel
+              user={currentUser}
+              onUserUpdated={(updated) => {
+                updateUser(updated);
+                void loadAllData(true);
+              }}
+            />
+          )}
         </>
       ) : (
         <div className="space-y-4 sm:space-y-5">
@@ -673,7 +806,7 @@ export default function App() {
                 currentUser={currentUser}
                 workLocations={locations}
                 enforceGeofence={Boolean(settings?.enforceLocationGeofence)}
-                onAttendanceSuccess={loadAllData}
+                onAttendanceSuccess={() => void loadAllData(true)}
               />
               <UserAttendanceHistory records={userAttendanceRecords} />
             </div>
@@ -682,7 +815,7 @@ export default function App() {
               user={currentUser}
               onUserUpdated={(updated) => {
                 updateUser(updated);
-                loadAllData();
+                void loadAllData(true);
               }}
             />
           )}
@@ -705,12 +838,13 @@ export default function App() {
         isSyncing={isSyncing}
         onRefreshAll={handleManualRefresh}
         isRefreshing={isRefreshing}
+        statusMonitor={statusMonitor}
         onOpenShareModal={() => {
           setShareTargetUser(currentUser);
           setShareInitialTab('share');
           setIsShareModalOpen(true);
         }}
-        onOpenDatabaseModal={() => setIsDbShieldModalOpen(true)}
+        onOpenDatabaseModal={isAdmin ? () => setIsDbShieldModalOpen(true) : undefined}
       />
 
       <main className="flex-1 w-full px-2 py-2.5 sm:px-4 sm:py-4 lg:px-6 lg:py-5 flex flex-col items-center min-w-0 pb-safe">
@@ -795,6 +929,9 @@ export default function App() {
           departments={departments}
           targetUser={shareTargetUser}
           initialTab={shareInitialTab}
+          sessionPasswords={sessionPasswords}
+          onPasswordIssued={handlePasswordIssued}
+          onRefresh={() => void loadAllData(true)}
         />
       )}
 

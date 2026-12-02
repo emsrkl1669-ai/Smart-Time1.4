@@ -1,10 +1,11 @@
 export type Role =
   | 'ROLE_SUPER_ADMIN'
   | 'ROLE_ADMIN'
+  | 'ROLE_MANAGER'
   | 'ROLE_EMPLOYEE'
   | 'ROLE_VOLUNTEER';
 
-export type LegacyRole = 'admin' | 'employee' | 'volunteer';
+export type LegacyRole = 'admin' | 'manager' | 'employee' | 'volunteer' | 'user';
 export type AnyRole = Role | LegacyRole;
 
 export const VOLUNTEER_POSITION_PREFIXES = [
@@ -40,6 +41,15 @@ export const ROLE_PERMISSIONS: Record<Role, readonly string[]> = {
     'UNLOCK_ACCOUNTS',
     'BACKUP_RESTORE',
   ],
+  ROLE_MANAGER: [
+    'CHECK_IN',
+    'CHECK_OUT',
+    'SELFIE_ATTENDANCE',
+    'VIEW_OWN_REPORT',
+    'VIEW_DEPARTMENT_DATA',
+    'VIEW_DEPARTMENT_REPORT',
+    'CHANGE_PASSWORD',
+  ],
   ROLE_EMPLOYEE: [
     'CHECK_IN',
     'CHECK_OUT',
@@ -71,6 +81,9 @@ export function normalizeRole(role?: string, position?: string): Role {
   if (upper === 'ROLE_ADMIN' || upper === 'ADMIN') {
     return 'ROLE_ADMIN';
   }
+  if (upper === 'ROLE_MANAGER' || upper === 'MANAGER' || upper === 'DEPT_MANAGER') {
+    return 'ROLE_MANAGER';
+  }
   if (upper === 'ROLE_VOLUNTEER' || upper === 'VOLUNTEER') {
     return 'ROLE_VOLUNTEER';
   }
@@ -82,7 +95,7 @@ export function normalizeRole(role?: string, position?: string): Role {
 
 export function inferRoleFromPosition(position?: string, requestedRole?: string): Role {
   const normalized = normalizeRole(requestedRole, position);
-  if (normalized === 'ROLE_SUPER_ADMIN' || normalized === 'ROLE_ADMIN') {
+  if (normalized === 'ROLE_SUPER_ADMIN' || normalized === 'ROLE_ADMIN' || normalized === 'ROLE_MANAGER') {
     return normalized;
   }
   if (hasVolunteerPositionPrefix(position)) {
@@ -100,6 +113,15 @@ export function isAdminRole(role?: string): boolean {
   return r === 'ROLE_SUPER_ADMIN' || r === 'ROLE_ADMIN';
 }
 
+export function isManagerRole(role?: string): boolean {
+  return normalizeRole(role) === 'ROLE_MANAGER';
+}
+
+export function isManagerOrAdminRole(role?: string): boolean {
+  const r = normalizeRole(role);
+  return r === 'ROLE_SUPER_ADMIN' || r === 'ROLE_ADMIN' || r === 'ROLE_MANAGER';
+}
+
 export function isVolunteerRole(role?: string): boolean {
   return normalizeRole(role) === 'ROLE_VOLUNTEER';
 }
@@ -115,7 +137,7 @@ export function canManageTargetRole(actorRole?: string, targetRole?: string): bo
     return true;
   }
   if (actor === 'ROLE_ADMIN') {
-    return target === 'ROLE_EMPLOYEE' || target === 'ROLE_VOLUNTEER';
+    return target === 'ROLE_MANAGER' || target === 'ROLE_EMPLOYEE' || target === 'ROLE_VOLUNTEER';
   }
   return false;
 }
@@ -126,6 +148,8 @@ export function getRoleLabelThai(role?: string): string {
       return 'Super Admin';
     case 'ROLE_ADMIN':
       return 'ผู้ดูแลระบบ (Admin)';
+    case 'ROLE_MANAGER':
+      return 'หัวหน้าแผนก (Manager)';
     case 'ROLE_VOLUNTEER':
       return 'อาสาสมัคร';
     case 'ROLE_EMPLOYEE':
@@ -188,6 +212,9 @@ export interface User {
   last_logout?: string;
   startDate?: string;              // YYYY-MM-DD วันเริ่มงาน
   membershipExpiryDate?: string;   // YYYY-MM-DD วันหมดอายุสมาชิก/บัตรอาสา
+  hasPassword?: boolean;
+  passwordPolicy?: 'bcrypt-12' | 'disabled';
+  passwordUpdatedAt?: string;
   documents?: UserDocument[];      // เอกสารแนบของผู้ใช้งาน
   lastLoginAt?: string;
   lastLoginIp?: string;
@@ -196,6 +223,16 @@ export interface User {
   created_at?: string;
   updatedAt?: string;
   updated_at?: string;
+}
+
+export interface BulkPasswordResetResultItem {
+  id: string;
+  username: string;
+  fullName: string;
+  role: Role;
+  departmentName: string;
+  temporaryPassword: string;
+  requirePasswordChange: boolean;
 }
 
 export interface Department {
@@ -278,6 +315,15 @@ export interface AuthResponse {
   expiresIn?: number;
   sessionTimeoutMs?: number;
   requirePasswordChange?: boolean;
+}
+
+export interface AdminDirectoryAccount {
+  id: string;
+  username: string;
+  fullName: string;
+  role: Role;
+  position: string;
+  employeeCode: string;
 }
 
 export type AuditAction =

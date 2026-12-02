@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import QRCode from 'qrcode';
 import {
   LogIn,
@@ -17,6 +17,8 @@ import {
   Sparkles,
   CheckCircle,
   Lock,
+  Crown,
+  UserCog,
 } from 'lucide-react';
 import {
   api,
@@ -29,7 +31,7 @@ import {
   normalizePassword,
 } from '../services/api';
 import { useAuth } from '../context/AuthContext';
-import { User } from '../types';
+import { User, AdminDirectoryAccount, isSuperAdminRole } from '../types';
 
 interface LoginModalProps {
   onLoginSuccess?: (user: User) => void;
@@ -57,8 +59,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onLoginSuccess }) => {
     userCount: 0,
     deptCount: 0,
   });
+  const [adminAccounts, setAdminAccounts] = useState<AdminDirectoryAccount[]>([]);
+  const passwordInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Check URL query (?u=...) or saved username convenience
+  // Check URL query (?u=... or ?admin=1) or saved username convenience
   useEffect(() => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
@@ -85,27 +89,54 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onLoginSuccess }) => {
     }
   }, []);
 
-  // Load non-PII system status from backend/Firestore on mount
+  // Load non-PII system status and public admin selector accounts on mount
   useEffect(() => {
     let active = true;
-    api
-      .getAuthStatus()
-      .then((status) => {
-        if (!active) return;
+    Promise.allSettled([api.getAuthStatus(), api.getAdminAccounts()]).then(([statusRes, adminsRes]) => {
+      if (!active) return;
+      if (statusRes.status === 'fulfilled') {
         setDbStatus({
           connected: true,
-          userCount: status.userCount,
-          deptCount: status.deptCount,
+          userCount: statusRes.value.userCount,
+          deptCount: statusRes.value.deptCount,
         });
-      })
-      .catch(() => {
-        if (!active) return;
+      } else {
         setDbStatus((prev) => ({ ...prev, connected: false }));
-      });
+      }
+
+      if (adminsRes.status === 'fulfilled' && Array.isArray(adminsRes.value)) {
+        setAdminAccounts(adminsRes.value);
+        if (typeof window !== 'undefined') {
+          const params = new URLSearchParams(window.location.search);
+          const wantAdmin = params.get('admin') === '1' || params.get('role') === 'admin';
+          if (wantAdmin && adminsRes.value.length > 0) {
+            const primary = adminsRes.value[0];
+            setUsername(primary.username);
+            setWelcomeUserPrompt(`เลือกบัญชีผู้ดูแลระบบ @${primary.username} กรุณากรอกรหัสผ่านเพื่อเข้าใช้งานทันที`);
+            setTimeout(() => passwordInputRef.current?.focus(), 60);
+          }
+        }
+      }
+    });
     return () => {
       active = false;
     };
   }, []);
+
+  const handleSelectAdminAccount = (acct: AdminDirectoryAccount) => {
+    const clean = normalizeIdentifier(acct.username);
+    if (normalizeIdentifier(username).toLowerCase() !== clean.toLowerCase()) {
+      setPassword('');
+    }
+    setUsername(clean);
+    setErrorMsg(null);
+    clearSessionError();
+    const roleTitle = isSuperAdminRole(acct.role) ? 'Super Admin' : 'Admin';
+    setWelcomeUserPrompt(`เลือกบัญชี ${roleTitle}: ${acct.fullName} (@${clean}) — กรอกรหัสผ่านเพื่อเข้าสู่ระบบทันที`);
+    setTimeout(() => {
+      passwordInputRef.current?.focus();
+    }, 30);
+  };
 
   const displayedError = errorMsg || sessionError;
 
@@ -325,6 +356,70 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onLoginSuccess }) => {
             </div>
           )}
 
+          {/* Quick Admin Account Selector */}
+          {adminAccounts.length > 0 && (
+            <div className="mb-4 p-3 rounded-2xl bg-indigo-50/70 border border-indigo-200/80">
+              <div className="flex items-center justify-between gap-2 mb-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-900">
+                  <Crown className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                  <span>ทางลัดเข้าสู่ระบบผู้ดูแลระบบ (Admin Quick Access)</span>
+                </div>
+                <span className="text-[10px] font-medium text-indigo-700">คลิกเลือกบัญชีแล้วใส่รหัสผ่าน</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {adminAccounts.map((acct) => {
+                  const isSelected = normalizeIdentifier(username).toLowerCase() === acct.username.toLowerCase();
+                  const isSuper = isSuperAdminRole(acct.role);
+                  return (
+                    <button
+                      key={acct.id}
+                      type="button"
+                      onClick={() => handleSelectAdminAccount(acct)}
+                      className={`text-left p-2 rounded-xl border transition cursor-pointer flex items-start gap-2 ${
+                        isSelected
+                          ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm shadow-indigo-600/20'
+                          : 'bg-white text-slate-800 border-indigo-200/80 hover:border-indigo-400 hover:bg-indigo-50/40'
+                      }`}
+                    >
+                      <div
+                        className={`p-1.5 rounded-lg shrink-0 ${
+                          isSelected
+                            ? 'bg-white/20 text-white'
+                            : isSuper
+                            ? 'bg-amber-100 text-amber-700'
+                            : 'bg-indigo-100 text-indigo-700'
+                        }`}
+                      >
+                        {isSuper ? <Crown className="w-3.5 h-3.5" /> : <UserCog className="w-3.5 h-3.5" />}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className={`text-[11px] font-bold truncate ${isSelected ? 'text-white' : 'text-slate-900'}`}>
+                            @{acct.username}
+                          </span>
+                          <span
+                            className={`text-[9px] font-bold px-1.5 py-0.5 rounded shrink-0 ${
+                              isSelected
+                                ? 'bg-white/20 text-white'
+                                : isSuper
+                                ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                                : 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                            }`}
+                          >
+                            {isSuper ? 'Super' : 'Admin'}
+                          </span>
+                        </div>
+                        <p className={`text-[10px] truncate mt-0.5 ${isSelected ? 'text-indigo-100' : 'text-slate-500'}`}>
+                          {acct.fullName}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Login Form */}
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
@@ -361,6 +456,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onLoginSuccess }) => {
               <div className="relative">
                 <Key className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                 <input
+                  ref={passwordInputRef}
                   type={showPassword ? 'text' : 'password'}
                   name="password"
                   required

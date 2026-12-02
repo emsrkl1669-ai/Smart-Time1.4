@@ -3,7 +3,7 @@ import { User, AuthResponse } from '../types';
 import {
   api,
   getAuthToken,
-  getRefreshToken,
+  getRememberMePreference,
   setOnSessionExpired,
   normalizeIdentifier,
   normalizePassword,
@@ -48,7 +48,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // Register global 401 session expiration callback from api.ts
   useEffect(() => {
-    setOnSessionExpired((msg) => {
+    setOnSessionExpired((msg?: string) => {
       setUser(null);
       setToken(null);
       setSessionError(msg || 'เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่');
@@ -56,34 +56,44 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => setOnSessionExpired(null);
   }, []);
 
-  // Verify remembered token on app startup
+  // Restore or verify active session on app startup (via memory token or HttpOnly refresh cookie)
   useEffect(() => {
     let active = true;
     const initAuth = async () => {
-      const existingToken = getAuthToken();
-      if (!existingToken) {
-        if (active) {
-          setIsInitializing(false);
-        }
-        return;
-      }
-
       try {
-        const result = await api.verifyToken();
-        if (!active) return;
+        const existingToken = getAuthToken();
+        if (existingToken) {
+          const result = await api.verifyToken();
+          if (!active) return;
 
-        if (result.valid && result.user) {
-          setUser(result.user);
-          setToken(getAuthToken());
-          if (result.sessionTimeoutMs && result.sessionTimeoutMs > 0) {
-            setSessionTimeoutMs(result.sessionTimeoutMs);
+          if (result.valid && result.user) {
+            setUser(result.user);
+            setToken(getAuthToken());
+            if (result.sessionTimeoutMs && result.sessionTimeoutMs > 0) {
+              setSessionTimeoutMs(result.sessionTimeoutMs);
+            }
+            lastActivityRef.current = Date.now();
+            return;
           }
-          lastActivityRef.current = Date.now();
-        } else {
           setUser(null);
           setToken(null);
           if (result.expired) {
             setSessionError('เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่');
+          }
+          return;
+        }
+
+        // Silent session restore using HttpOnly refresh cookie when Remember Me is enabled
+        if (getRememberMePreference() && isOnline()) {
+          const refreshed = await api.refreshAuthToken();
+          if (!active) return;
+          if (refreshed?.token && refreshed?.user) {
+            setUser(refreshed.user);
+            setToken(refreshed.token);
+            if (refreshed.sessionTimeoutMs && refreshed.sessionTimeoutMs > 0) {
+              setSessionTimeoutMs(refreshed.sessionTimeoutMs);
+            }
+            lastActivityRef.current = Date.now();
           }
         }
       } catch {
@@ -124,8 +134,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const refreshTimer = setInterval(async () => {
       if (!userRef.current || !isOnline()) return;
-      const activeRefresh = getRefreshToken();
-      if (!activeRefresh) return;
       const idleDuration = Date.now() - lastActivityRef.current;
       if (idleDuration >= sessionTimeoutMs) return;
 

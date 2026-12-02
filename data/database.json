@@ -15,7 +15,7 @@
       "role": "ROLE_ADMIN",
       "status": "active",
       "passwordHash": "$2b$12$1TiCOAJTjJxO3ahCxdK0/ut8kbSw2bJUPwX95FHjRJ7lanZThWTdm",
-      "lastLoginAt": "2026-12-01T09:02:17.776Z",
+      "lastLoginAt": "2026-12-02T02:01:53.918Z",
       "lastLoginIp": "127.0.0.1",
       "lastLoginDevice": "Browser • Unknown OS",
       "passwordDisabled": false,
@@ -23,12 +23,12 @@
       "account_locked": false,
       "login_attempt": 0,
       "password_changed": true,
-      "updatedAt": "2026-12-01T09:02:17.776Z",
-      "updated_at": "2026-12-01T09:02:17.776Z",
-      "last_login": "2026-12-01T09:02:17.776Z",
-      "last_logout": "",
+      "updatedAt": "2026-12-02T02:01:54.089Z",
+      "updated_at": "2026-12-02T02:01:54.089Z",
+      "last_login": "2026-12-02T02:01:53.918Z",
+      "last_logout": "2026-12-02T02:01:54.089Z",
       "created_at": "2026-11-04T01:31:07.973Z",
-      "refresh_token": "4089410e921eec30c535cad7341fc9043cdb5727d5f4ded284bce6bf492ba920"
+      "refresh_token": null
     },
     {
       "createdAt": "2026-11-04T01:31:07.973Z",
@@ -45,7 +45,7 @@
       "employeeCode": "05",
       "id": "usr_003_aleena",
       "passwordHash": "$2b$12$.VBxL8QTgxsOUyhHHaj5vuk2YGGpz.Icbj1Z/cXabbVM/fPtIDxLG",
-      "lastLoginAt": "2026-12-01T09:02:18.862Z",
+      "lastLoginAt": "2026-12-02T02:01:54.651Z",
       "lastLoginIp": "127.0.0.1",
       "lastLoginDevice": "Browser • Unknown OS",
       "passwordDisabled": false,
@@ -53,12 +53,12 @@
       "account_locked": false,
       "login_attempt": 0,
       "password_changed": true,
-      "updatedAt": "2026-12-01T09:02:18.862Z",
-      "updated_at": "2026-12-01T09:02:18.862Z",
-      "last_login": "2026-12-01T09:02:18.862Z",
-      "last_logout": "",
+      "updatedAt": "2026-12-02T02:01:54.803Z",
+      "updated_at": "2026-12-02T02:01:54.803Z",
+      "last_login": "2026-12-02T02:01:54.651Z",
+      "last_logout": "2026-12-02T02:01:54.803Z",
       "created_at": "2026-11-04T01:31:07.973Z",
-      "refresh_token": "504f7f8c61dd85cad28a578618323be9aabcb06b9b9e8d7e84902fd159227b50"
+      "refresh_token": null
     },
     {
       "departmentName": "บริจาค",
@@ -79,14 +79,14 @@
       "account_locked": false,
       "login_attempt": 0,
       "password_changed": true,
-      "last_login": "2026-12-01T09:02:21.300Z",
+      "last_login": "2026-12-02T01:51:35.532Z",
       "last_logout": "",
       "created_at": "2026-11-04T01:31:07.973Z",
-      "updated_at": "2026-12-01T09:02:21.300Z",
-      "refresh_token": "aa3e65e4c669e479174f009d94b0da1ead7b28fa0dfd9fb02c504d18e447d6b0",
+      "updated_at": "2026-12-02T01:51:35.532Z",
+      "refresh_token": "93c0c392b6a332b6a08fa567535ac95b372fb480a5814d5eb2c976e597c2c0df",
       "passwordDisabled": false,
-      "updatedAt": "2026-12-01T09:02:21.300Z",
-      "lastLoginAt": "2026-12-01T09:02:21.300Z",
+      "updatedAt": "2026-12-02T01:51:35.532Z",
+      "lastLoginAt": "2026-12-02T01:51:35.532Z",
       "lastLoginIp": "127.0.0.1",
       "lastLoginDevice": "Browser • Unknown OS"
     },
@@ -1551,7 +1551,7 @@
       "employeeCode": "03",
       "phoneNumber": "094-781-0499",
       "passwordHash": "$2b$12$/R4q9JbQ7HpFv58iElEe1.t.uGHVQl7r4e5l68Y9c7LPYtkRX9AvC",
-      "lastLoginAt": "2026-12-01T09:02:14.821Z",
+      "lastLoginAt": "2026-12-02T02:01:53.111Z",
       "lastLoginIp": "127.0.0.1",
       "lastLoginDevice": "Browser • Unknown OS",
       "passwordDisabled": false,
@@ -1559,12 +1559,12 @@
       "account_locked": false,
       "login_attempt": 0,
       "password_changed": true,
-      "updatedAt": "2026-12-01T09:02:14.821Z",
-      "updated_at": "2026-12-01T09:02:14.821Z",
-      "last_login": "2026-12-01T09:02:14.821Z",
-      "last_logout": "",
+      "updatedAt": "2026-12-02T02:01:53.360Z",
+      "updated_at": "2026-12-02T02:01:53.360Z",
+      "last_login": "2026-12-02T02:01:53.111Z",
+      "last_logout": "2026-12-02T02:01:53.360Z",
       "created_at": "2026-11-04T01:31:07.973Z",
-      "refresh_token": "f573ddbc6f486bbf3493df88a5ae6816bb99584ae91e3013610dc498a3efcbe9"
+      "refresh_token": null
     }
   ],
   "departments": [
@@ -2361,5 +2361,5 @@
     }
   },
   "authSchemaVersion": 5,
-  "lastSavedAt": "2026-12-01T09:02:26.784Z"
+  "lastSavedAt": "2026-12-02T02:01:54.803Z"
 }

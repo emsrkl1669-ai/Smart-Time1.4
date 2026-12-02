@@ -22,7 +22,7 @@ import {
   Sparkles,
   Info,
 } from 'lucide-react';
-import { User, Department, isAdminRole } from '../types';
+import { User, Department, isAdminRole, canManageTargetRole } from '../types';
 import { api, getPublicAppUrl, copyTextToClipboard } from '../services/api';
 
 interface ShareAppModalProps {
@@ -33,6 +33,20 @@ interface ShareAppModalProps {
   departments?: Department[];
   targetUser?: User | null;
   initialTab?: 'share' | 'credentials';
+  sessionPasswords?: Record<string, string>;
+  onPasswordIssued?: (entries: Record<string, string>) => void;
+  onRefresh?: () => void;
+}
+
+function generateTempPasswordClient(length = 8): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+  const buf = new Uint32Array(length);
+  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+    window.crypto.getRandomValues(buf);
+  } else {
+    for (let i = 0; i < length; i++) buf[i] = Math.floor(Math.random() * alphabet.length);
+  }
+  return Array.from(buf, (n) => alphabet.charAt(n % alphabet.length)).join('');
 }
 
 export const ShareAppModal: React.FC<ShareAppModalProps> = ({
@@ -43,6 +57,9 @@ export const ShareAppModal: React.FC<ShareAppModalProps> = ({
   departments = [],
   targetUser,
   initialTab = 'share',
+  sessionPasswords = {},
+  onPasswordIssued,
+  onRefresh,
 }) => {
   const [activeTab, setActiveTab] = useState<'share' | 'credentials'>(initialTab);
   const [appQrUrl, setAppQrUrl] = useState<string>('');
@@ -58,26 +75,20 @@ export const ShareAppModal: React.FC<ShareAppModalProps> = ({
     targetUser?.id || currentUser.id
   );
   const [userSearchQuery, setUserSearchQuery] = useState('');
-  const [passwordsMap, setPasswordsMap] = useState<Record<string, string>>({});
+  const [localPasswordsMap, setLocalPasswordsMap] = useState<Record<string, string>>({});
   const [shareSuccessToast, setShareSuccessToast] = useState<string | null>(null);
+  const [inlineResetInput, setInlineResetInput] = useState('');
+  const [inlineRequireChange, setInlineRequireChange] = useState(false);
+  const [isIssuingInline, setIsIssuingInline] = useState(false);
+  const [inlineResetError, setInlineResetError] = useState<string | null>(null);
 
   // Base URL (Uses Public Shared URL so external devices/phones can access without Google developer auth)
   const baseUrl = typeof window !== 'undefined' ? getPublicAppUrl() : '';
 
-  // Load passwords when admin
-  useEffect(() => {
-    if (isAdmin && isOpen) {
-      api.getUsersWithPasswords().then((list) => {
-        const map: Record<string, string> = {};
-        list.forEach((u) => {
-          if (u.id && (u as any).password) {
-            map[u.id] = (u as any).password;
-          }
-        });
-        setPasswordsMap(map);
-      }).catch(() => {});
-    }
-  }, [isAdmin, isOpen]);
+  const mergedPasswordsMap = React.useMemo(
+    () => ({ ...localPasswordsMap, ...sessionPasswords }),
+    [localPasswordsMap, sessionPasswords]
+  );
 
   // Set target user when prop changes
   useEffect(() => {
@@ -89,9 +100,39 @@ export const ShareAppModal: React.FC<ShareAppModalProps> = ({
 
   // Selected User object
   const selectedUser = users.find((u) => u.id === selectedUserId) || currentUser;
+  const issuedSessionPassword = mergedPasswordsMap[selectedUser.id];
+  const canIssueForSelected = isAdmin && canManageTargetRole(currentUser.role, selectedUser.role);
   const userPassword =
-    passwordsMap[selectedUser.id] ||
-    'เข้ารหัสด้วย bcrypt (ติดต่อผู้ดูแลระบบหากต้องการรีเซ็ต)';
+    issuedSessionPassword ||
+    (selectedUser.passwordDisabled
+      ? 'ปิดใช้งานรหัสผ่าน (กรุณาตั้งรหัสใหม่ก่อนเข้าสู่ระบบ)'
+      : 'เข้ารหัสด้วย bcrypt-12 (ออกรหัสใหม่ด้านล่างเพื่อส่งต่อ)');
+
+  const handleIssueInlinePassword = async (passwordToSet: string) => {
+    const clean = passwordToSet.trim();
+    if (clean.length < 4) {
+      setInlineResetError('กรุณากำหนดรหัสผ่านอย่างน้อย 4 ตัวอักษร');
+      return;
+    }
+    setIsIssuingInline(true);
+    setInlineResetError(null);
+    try {
+      await api.resetUserPassword(selectedUser.id, clean, {
+        requirePasswordChange: inlineRequireChange,
+      });
+      setLocalPasswordsMap((prev) => ({ ...prev, [selectedUser.id]: clean }));
+      onPasswordIssued?.({ [selectedUser.id]: clean });
+      setShowPassword(true);
+      setInlineResetInput('');
+      setShareSuccessToast(`ออกรหัสผ่านชั่วคราวให้ "${selectedUser.fullName}" และใส่ลงในการ์ดเรียบร้อยแล้ว`);
+      setTimeout(() => setShareSuccessToast(null), 3500);
+      onRefresh?.();
+    } catch (err: any) {
+      setInlineResetError(err?.message || 'ออกรหัสผ่านไม่สำเร็จ');
+    } finally {
+      setIsIssuingInline(false);
+    }
+  };
 
   // Personal Direct Login URL with auto-fill username query
   const personalLoginUrl = `${baseUrl}?u=${encodeURIComponent(selectedUser.username)}`;
@@ -451,12 +492,12 @@ export const ShareAppModal: React.FC<ShareAppModalProps> = ({
                     </div>
                     <div className="flex items-center gap-1.5">
                       <span className="font-mono font-bold text-emerald-300 text-xs sm:text-sm bg-emerald-400/10 px-2 py-0.5 rounded-lg border border-emerald-400/20">
-                        {showPassword ? userPassword : '••••••••'}
+                        {showPassword || issuedSessionPassword ? userPassword : '••••••••'}
                       </span>
                       <button
                         type="button"
                         onClick={() => setShowPassword(!showPassword)}
-                        className="text-slate-400 hover:text-white p-1 rounded-md transition"
+                        className="text-slate-400 hover:text-white p-1 rounded-md transition cursor-pointer"
                         title={showPassword ? 'ซ่อนรหัสผ่าน' : 'แสดงรหัสผ่าน'}
                       >
                         {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
@@ -464,6 +505,52 @@ export const ShareAppModal: React.FC<ShareAppModalProps> = ({
                     </div>
                   </div>
                 </div>
+
+                {/* Inline One-Step Temporary Password Issuance for Admin */}
+                {canIssueForSelected && !issuedSessionPassword && (
+                  <div className="bg-indigo-950/80 border border-indigo-400/30 rounded-xl p-3 mb-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-indigo-200 font-semibold">
+                      <span>🔐 รหัสเดิมถูกเข้ารหัสทางเดียว (Bcrypt 12-Round) — ตั้งรหัสใหม่สำหรับส่งต่อได้ทันที:</span>
+                    </div>
+                    {inlineResetError && (
+                      <div className="text-[11px] text-rose-300 font-medium">{inlineResetError}</div>
+                    )}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={inlineResetInput}
+                        onChange={(e) => setInlineResetInput(e.target.value)}
+                        placeholder="กำหนดรหัสชั่วคราว (เช่น 123456)"
+                        className="flex-1 min-w-[140px] px-2.5 py-1.5 rounded-lg bg-slate-900/90 border border-white/20 text-xs text-white font-mono placeholder:text-slate-400 focus:outline-hidden focus:border-emerald-400"
+                      />
+                      <button
+                        type="button"
+                        disabled={isIssuingInline}
+                        onClick={() => setInlineResetInput(generateTempPasswordClient(8))}
+                        className="px-2.5 py-1.5 bg-white/10 hover:bg-white/20 text-amber-200 rounded-lg text-[11px] font-semibold transition cursor-pointer shrink-0"
+                      >
+                        🎲 สุ่ม 8 หลัก
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isIssuingInline || !inlineResetInput.trim()}
+                        onClick={() => void handleIssueInlinePassword(inlineResetInput)}
+                        className="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-600 disabled:opacity-50 text-white rounded-lg text-[11px] font-bold transition cursor-pointer shrink-0"
+                      >
+                        {isIssuingInline ? 'กำลังบันทึก...' : 'ตั้งรหัส & ใส่ในการ์ด'}
+                      </button>
+                    </div>
+                    <label className="flex items-center gap-1.5 text-[10px] text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={inlineRequireChange}
+                        onChange={(e) => setInlineRequireChange(e.target.checked)}
+                        className="rounded border-white/30 bg-slate-900 text-emerald-500"
+                      />
+                      <span>บังคับให้ผู้ใช้ตั้งรหัสผ่านส่วนตัวใหม่เมื่อเข้าสู่ระบบครั้งถัดไป</span>
+                    </label>
+                  </div>
+                )}
 
                 {/* Personal Direct Link */}
                 <div className="bg-white/5 p-2.5 rounded-xl border border-white/10 text-[11px] text-slate-300 mb-3 flex items-center justify-between gap-2">

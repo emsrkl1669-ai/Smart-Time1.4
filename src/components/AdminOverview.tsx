@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { User, Department, AttendanceRecord, SystemSettings, isAdminRole, isEmployeeRole, isVolunteerRole } from '../types';
+import { api, type TelemetrySnapshot, type StatusMonitorSnapshot } from '../services/api';
 import { getThaiDateOffsetStr, getThaiDateTime } from '../utils/thaiTime';
 import {
   Users,
@@ -17,6 +18,10 @@ import {
   BarChart3,
   ShieldCheck,
   Laptop,
+  Database,
+  Activity,
+  RefreshCw,
+  Trash2,
 } from 'lucide-react';
 
 interface AdminOverviewProps {
@@ -24,6 +29,12 @@ interface AdminOverviewProps {
   departments: Department[];
   records: AttendanceRecord[];
   settings?: SystemSettings | null;
+  isManager?: boolean;
+  departmentName?: string;
+  telemetry?: TelemetrySnapshot;
+  statusMonitor?: StatusMonitorSnapshot;
+  onRefreshTelemetry?: () => void;
+  onTestFirestore?: () => Promise<void>;
   onNavigateTab: (
     tab: 'users' | 'personnel' | 'attendance' | 'locations' | 'map' | 'reports' | 'line' | 'audit'
   ) => void;
@@ -34,6 +45,12 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
   departments,
   records,
   settings,
+  isManager = false,
+  departmentName,
+  telemetry,
+  statusMonitor,
+  onRefreshTelemetry,
+  onTestFirestore,
   onNavigateTab,
 }) => {
   const thaiNow = getThaiDateTime();
@@ -43,6 +60,31 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
   const standardCheckOut = settings?.standardCheckOutTime || '17:30';
 
   const [chartPeriod, setChartPeriod] = useState<'daily' | 'monthly' | 'yearly'>('daily');
+  const [probeMessage, setProbeMessage] = useState<string | null>(null);
+  const [isProbing, setIsProbing] = useState(false);
+
+  const cacheStats = api.getCacheStats();
+  const totalSystemRecords = users.length + records.length + departments.length;
+
+  const handleRunFirestoreTest = async () => {
+    if (!onTestFirestore) return;
+    setIsProbing(true);
+    setProbeMessage(null);
+    try {
+      await onTestFirestore();
+      setProbeMessage('ตรวจสอบการเชื่อมต่อ Cloud Firestore และโหมด Failover เสร็จสมบูรณ์');
+    } catch {
+      setProbeMessage('ไม่สามารถเชื่อมต่อ Cloud Firestore ได้ในขณะนี้ — ระบบใช้ฐานข้อมูลกลาง/API สำรองอัตโนมัติ');
+    } finally {
+      setIsProbing(false);
+    }
+  };
+
+  const handlePurgeAndRefresh = () => {
+    api.clearCache();
+    onRefreshTelemetry?.();
+    setProbeMessage('ล้างหน่วยความจำ Cache 5 นาที และดึงข้อมูลล่าสุดเรียบร้อยแล้ว');
+  };
 
   const todayRecords = useMemo(() => records.filter((r) => r.date === todayStr), [records, todayStr]);
 
@@ -181,15 +223,23 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
         <div className="relative z-10">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
             <span className="text-[11px] sm:text-xs font-semibold px-3 py-1 rounded-full bg-indigo-500/30 text-indigo-200 border border-indigo-400/30 inline-block">
-              Enterprise Admin Control Center • Cloud Real-Time Sync
+              {isManager
+                ? `Department Manager Control Center • แผนก ${departmentName || 'ในสังกัด'}`
+                : 'Enterprise Admin Control Center • Cloud Real-Time Sync'}
             </span>
-            <span className="text-[11px] text-emerald-300 font-mono">
+            <span className="text-[11px] text-emerald-300 font-mono tabular-nums">
               เวลามาตรฐานเข้า-ออก: {standardCheckIn} - {standardCheckOut} น.
             </span>
           </div>
-          <h2 className="text-lg sm:text-2xl font-bold">ภาพรวมการลงเวลาและบุคลากรองค์กร Real-Time</h2>
+          <h2 className="text-lg sm:text-2xl font-bold">
+            {isManager
+              ? `ภาพรวมการลงเวลาและบุคลากรแผนก ${departmentName || ''}`
+              : 'ภาพรวมการลงเวลาและบุคลากรองค์กร Real-Time'}
+          </h2>
           <p className="text-xs sm:text-sm text-slate-300 mt-1 max-w-3xl">
-            แสดงข้อมูลของพนักงานและอาสาสมัครทุกคนแบบ Real-Time พร้อมตำแหน่ง GPS ล่าสุด สถิติรายวัน/เดือน/ปี และการติดตามเวลาทำงาน
+            {isManager
+              ? 'แสดงข้อมูลพนักงานและอาสาสมัครเฉพาะในแผนกของท่านแบบ Real-Time พร้อมตำแหน่ง GPS และรายงานสรุป'
+              : 'แสดงข้อมูลของพนักงานและอาสาสมัครทุกคนแบบ Real-Time พร้อมตำแหน่ง GPS ล่าสุด สถิติรายวัน/เดือน/ปี และการติดตามเวลาทำงาน'}
           </p>
 
           <div className="flex flex-wrap gap-2 mt-4">
@@ -198,22 +248,26 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
               onClick={() => onNavigateTab('personnel')}
               className="px-3.5 py-2 bg-white/15 hover:bg-white/25 text-white text-xs font-semibold rounded-xl flex items-center gap-1.5 transition cursor-pointer"
             >
-              <Users className="w-3.5 h-3.5" /> บุคลากรทั้งหมด
+              <Users className="w-3.5 h-3.5" /> {isManager ? 'บุคลากรในแผนก' : 'บุคลากรทั้งหมด'}
             </button>
-            <button
-              type="button"
-              onClick={() => onNavigateTab('users')}
-              className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-xl flex items-center gap-1.5 transition cursor-pointer"
-            >
-              <UserPlus className="w-3.5 h-3.5" /> จัดการผู้ใช้ & สิทธิ์
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigateTab('audit')}
-              className="px-3.5 py-2 bg-slate-700 hover:bg-slate-600 text-white text-xs font-semibold rounded-xl flex items-center gap-1.5 transition cursor-pointer"
-            >
-              <ShieldCheck className="w-3.5 h-3.5" /> Audit Log ระบบ
-            </button>
+            {!isManager && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('users')}
+                  className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-xl flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  <UserPlus className="w-3.5 h-3.5" /> จัดการผู้ใช้ & สิทธิ์
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('audit')}
+                  className="px-3.5 py-2 bg-slate-700 hover:bg-slate-600 text-white text-xs font-semibold rounded-xl flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" /> Audit Log ระบบ
+                </button>
+              </>
+            )}
             <button
               type="button"
               onClick={() => onNavigateTab('reports')}
@@ -223,6 +277,97 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
             </button>
           </div>
         </div>
+      </div>
+
+      {/* Firestore & 5-Min Cache Telemetry Monitor Card */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-2xs space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5">
+            <div className="p-2 rounded-xl bg-slate-100 text-indigo-600 shrink-0">
+              <Database className="w-4 h-4" />
+            </div>
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">
+                ติดตามสถานะฐานข้อมูล Cloud Firestore &amp; ระบบ Cache 5 นาที
+              </h3>
+              <p className="text-[11px] text-slate-500">
+                ลด Read Quota ด้วย Cache อัตโนมัติ 5 นาที, Retry 3 ครั้ง และ Failover ไปยัง API Server สำรอง
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {onTestFirestore && (
+              <button
+                type="button"
+                disabled={isProbing}
+                onClick={handleRunFirestoreTest}
+                className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+              >
+                <Activity className={`w-3.5 h-3.5 text-indigo-600 ${isProbing ? 'animate-spin' : ''}`} />
+                <span>ทดสอบเชื่อมต่อ Firestore</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handlePurgeAndRefresh}
+              className="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>ล้าง Cache &amp; รีเฟรช</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+            <span className="text-[11px] text-slate-500 block">จำนวนผู้ใช้งาน</span>
+            <span className="text-lg font-bold text-slate-900 tabular-nums">{users.length}</span>
+          </div>
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+            <span className="text-[11px] text-slate-500 block">จำนวนข้อมูลรวม</span>
+            <span className="text-lg font-bold text-slate-900 tabular-nums">{totalSystemRecords}</span>
+          </div>
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+            <span className="text-[11px] text-slate-500 block">สถานะการเชื่อมต่อ</span>
+            <span className="text-xs font-bold text-slate-900 block mt-1 truncate" title={statusMonitor?.label}>
+              {statusMonitor?.label || (telemetry?.connected ? 'เชื่อมต่อสำเร็จ' : 'ใช้งานผ่าน Cache')}
+            </span>
+          </div>
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+            <span className="text-[11px] text-slate-500 block">Firestore Read / Write</span>
+            <span className="text-lg font-bold text-indigo-700 tabular-nums">
+              {telemetry?.reads ?? 0} / {telemetry?.writes ?? 0}
+            </span>
+          </div>
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+            <span className="text-[11px] text-slate-500 block">Cache Hit (ลด Read)</span>
+            <span className="text-lg font-bold text-emerald-700 tabular-nums">
+              {telemetry?.cacheHits ?? 0} ({cacheStats.hitRate}%)
+            </span>
+          </div>
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+            <span className="text-[11px] text-slate-500 block">Error / API Fallback</span>
+            <span
+              className={`text-lg font-bold tabular-nums ${
+                (telemetry?.errors ?? 0) > 0 ? 'text-rose-600' : 'text-slate-900'
+              }`}
+            >
+              {telemetry?.errors ?? 0} / {telemetry?.apiFallbacks ?? 0}
+            </span>
+          </div>
+        </div>
+
+        {(probeMessage || telemetry?.lastError) && (
+          <div className="text-[11px] px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-slate-700 flex flex-wrap items-center justify-between gap-2">
+            <span>{probeMessage || `สถานะล่าสุด: ${telemetry?.lastError}`}</span>
+            {statusMonitor?.updatedAt && (
+              <span className="text-slate-400 font-mono tabular-nums">
+                {new Date(statusMonitor.updatedAt).toLocaleTimeString('th-TH')}
+              </span>
+            )}
+          </div>
+        )}
       </div>
 
       {/* 8 Enterprise KPIs Grid */}
@@ -537,13 +682,15 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">จำนวนบุคลากรและการลงเวลาประจำวันแยกตามแผนก</p>
           </div>
-          <button
-            type="button"
-            onClick={() => onNavigateTab('users')}
-            className="text-xs text-indigo-600 hover:text-indigo-700 font-semibold cursor-pointer"
-          >
-            จัดการแผนก & ผู้ใช้ &rarr;
-          </button>
+          {!isManager && (
+            <button
+              type="button"
+              onClick={() => onNavigateTab('users')}
+              className="text-xs text-indigo-600 hover:text-indigo-700 font-semibold cursor-pointer"
+            >
+              จัดการแผนก &amp; ผู้ใช้ &rarr;
+            </button>
+          )}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">

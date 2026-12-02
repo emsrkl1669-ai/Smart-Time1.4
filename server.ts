@@ -23,6 +23,7 @@ import {
   inferRoleFromPosition,
   isAdminRole,
   isSuperAdminRole,
+  isManagerRole,
   canManageTargetRole,
   getRoleLabelThai,
 } from './src/types.js';
@@ -43,6 +44,9 @@ import {
   getDocFromServer,
   getDocs,
   collection,
+  query,
+  where,
+  limit,
   deleteDoc,
   setLogLevel,
   terminate,
@@ -65,8 +69,16 @@ try {
   console.warn('Firebase initialization warning:', fbErr);
 }
 
-// Asynchronous Cloud Firestore Helpers with Quota Circuit Breaker
+// Asynchronous Cloud Firestore Helpers with Quota & Permission Circuit Breaker
 let firestoreQuotaExhaustedUntil = 0;
+
+const serverFirestoreStats = {
+  reads: 0,
+  writes: 0,
+  errors: 0,
+  permissionDenied: false,
+  lastError: null as string | null,
+};
 
 function isFirestoreQuotaError(err: any): boolean {
   const code = String(err?.code || '').toLowerCase();
@@ -79,9 +91,21 @@ function isFirestoreQuotaError(err: any): boolean {
   );
 }
 
-function noteFirestoreQuotaHit(context: string, err: any) {
+function isFirestorePermissionError(err: any): boolean {
+  const code = String(err?.code || '').toLowerCase();
+  const msg = String(err?.message || err || '');
+  return (
+    code === 'permission-denied' ||
+    msg.includes('PERMISSION_DENIED') ||
+    msg.includes('Missing or insufficient permissions')
+  );
+}
+
+function noteFirestoreQuotaHit(context: string, _err: any) {
   const wasLimited = Date.now() < firestoreQuotaExhaustedUntil;
   firestoreQuotaExhaustedUntil = Date.now() + 15 * 60 * 1000;
+  serverFirestoreStats.errors += 1;
+  serverFirestoreStats.lastError = `quota-exceeded (${context})`;
   if (!wasLimited) {
     console.info(`ℹ️ Cloud Firestore read/write quota reached during ${context}; using local central database until daily quota resets.`);
   }
@@ -92,16 +116,23 @@ function isFirestoreQuotaActive(): boolean {
 }
 
 async function firestoreSet(collectionName: string, docId: string, data: any): Promise<boolean> {
-  if (!firestoreDb || isFirestoreQuotaActive()) return false;
+  if (!firestoreDb || isFirestoreQuotaActive() || serverFirestoreStats.permissionDenied) return false;
   try {
     // Replace full document cleanly so cleared/emptied fields never resurrect from old merge data
     const cleanData = JSON.parse(JSON.stringify(data));
     await setDoc(doc(firestoreDb, collectionName, docId), cleanData);
+    serverFirestoreStats.writes += 1;
     return true;
   } catch (err) {
+    serverFirestoreStats.errors += 1;
     if (isFirestoreQuotaError(err)) {
       noteFirestoreQuotaHit(`write ${collectionName}/${docId}`, err);
+    } else if (isFirestorePermissionError(err)) {
+      serverFirestoreStats.permissionDenied = true;
+      serverFirestoreStats.lastError = `permission-denied (${collectionName}/${docId})`;
+      console.info(`ℹ️ Cloud Firestore client rules active; keeping central database primary.`);
     } else {
+      serverFirestoreStats.lastError = String((err as any)?.message || err);
       console.warn(`Firestore write notice (${collectionName}/${docId}):`, err);
     }
     return false;
@@ -109,13 +140,19 @@ async function firestoreSet(collectionName: string, docId: string, data: any): P
 }
 
 async function firestoreDelete(collectionName: string, docId: string) {
-  if (!firestoreDb || isFirestoreQuotaActive()) return;
+  if (!firestoreDb || isFirestoreQuotaActive() || serverFirestoreStats.permissionDenied) return;
   try {
     await deleteDoc(doc(firestoreDb, collectionName, docId));
+    serverFirestoreStats.writes += 1;
   } catch (err) {
+    serverFirestoreStats.errors += 1;
     if (isFirestoreQuotaError(err)) {
       noteFirestoreQuotaHit(`delete ${collectionName}/${docId}`, err);
+    } else if (isFirestorePermissionError(err)) {
+      serverFirestoreStats.permissionDenied = true;
+      serverFirestoreStats.lastError = `permission-denied (delete ${collectionName}/${docId})`;
     } else {
+      serverFirestoreStats.lastError = String((err as any)?.message || err);
       console.warn(`Firestore delete notice (${collectionName}/${docId}):`, err);
     }
   }
@@ -266,6 +303,15 @@ function generateAsciiUsername(
   return candidate.toLowerCase();
 }
 
+function generateSecureTempPassword(length = 8): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+  let result = '';
+  for (let i = 0; i < length; i++) {
+    result += alphabet.charAt(crypto.randomInt(0, alphabet.length));
+  }
+  return result;
+}
+
 function stripSensitiveUser(user: User): User {
   const {
     password: _pw,
@@ -275,6 +321,7 @@ function stripSensitiveUser(user: User): User {
   } = user;
   const role = normalizeRole(rest.role, rest.position);
   const isActive = rest.is_active !== undefined ? Boolean(rest.is_active) : rest.status !== 'inactive';
+  const hasPassword = Boolean(!rest.passwordDisabled && user.passwordHash);
   return {
     ...rest,
     role,
@@ -284,6 +331,9 @@ function stripSensitiveUser(user: User): User {
     account_locked: Boolean(rest.account_locked),
     login_attempt: Number.isFinite(Number(rest.login_attempt)) ? Number(rest.login_attempt) : 0,
     password_changed: rest.password_changed !== undefined ? Boolean(rest.password_changed) : true,
+    hasPassword,
+    passwordPolicy: hasPassword ? 'bcrypt-12' : 'disabled',
+    passwordUpdatedAt: rest.passwordUpdatedAt || rest.updated_at || rest.updatedAt || '',
     last_login: rest.last_login || rest.lastLoginAt || '',
     last_logout: rest.last_logout || '',
     created_at: rest.created_at || rest.createdAt || '',
@@ -326,6 +376,102 @@ function signRefreshToken(user: User): string {
   return jwt.sign(payload, JWT_REFRESH_SECRET, {
     expiresIn: REFRESH_TOKEN_EXPIRES_IN as jwt.SignOptions['expiresIn'],
   });
+}
+
+const REFRESH_COOKIE_NAME = 'st_refresh';
+const REFRESH_COOKIE_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
+
+function parseCookies(req: Request): Record<string, string> {
+  const header = req.headers.cookie;
+  if (!header || typeof header !== 'string') return {};
+  const result: Record<string, string> = {};
+  for (const part of header.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(val);
+    } catch {
+      result[key] = val;
+    }
+  }
+  return result;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const rawFwdProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  const originHeader = String(req.headers.origin || '').toLowerCase();
+  return (
+    req.secure ||
+    req.protocol === 'https' ||
+    rawFwdProto.includes('https') ||
+    originHeader.startsWith('https://')
+  );
+}
+
+function setRefreshCookie(req: Request, res: Response, refreshToken: string, rememberMe: boolean = true) {
+  const https = isHttpsRequest(req);
+  const parts = [
+    `${REFRESH_COOKIE_NAME}=${encodeURIComponent(refreshToken)}`,
+    'Path=/api',
+    'HttpOnly',
+    ...(rememberMe ? [`Max-Age=${REFRESH_COOKIE_MAX_AGE_SECONDS}`] : []),
+    ...(https ? ['SameSite=None', 'Secure', 'Partitioned'] : ['SameSite=Lax']),
+  ];
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearRefreshCookie(req: Request, res: Response) {
+  const https = isHttpsRequest(req);
+  const parts = [
+    `${REFRESH_COOKIE_NAME}=`,
+    'Path=/api',
+    'HttpOnly',
+    'Max-Age=0',
+    'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+    ...(https ? ['SameSite=None', 'Secure', 'Partitioned'] : ['SameSite=Lax']),
+  ];
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function isTrustedOrigin(origin: string, reqHost?: string): boolean {
+  if (!origin) return false;
+  try {
+    const parsed = new URL(origin);
+    const hostname = parsed.hostname.toLowerCase();
+    const hostNoPort = String(reqHost || '').split(':')[0].toLowerCase();
+    if (hostNoPort && hostname === hostNoPort) return true;
+    if (hostname === 'localhost' || hostname === '127.0.0.1') return true;
+    if (
+      hostname.endsWith('.run.app') ||
+      hostname.endsWith('.vercel.app') ||
+      hostname.endsWith('.web.app') ||
+      hostname.endsWith('.firebaseapp.com')
+    ) {
+      return true;
+    }
+    const configuredAppUrl = (process.env.APP_URL || '').trim();
+    if (configuredAppUrl && configuredAppUrl !== 'MY_APP_URL') {
+      try {
+        if (new URL(configuredAppUrl).hostname.toLowerCase() === hostname) return true;
+      } catch {}
+    }
+  } catch {}
+  return false;
+}
+
+function verifyCookieCsrf(req: Request): boolean {
+  const xrw = String(req.headers['x-requested-with'] || '').trim().toLowerCase();
+  if (xrw === 'smarttimepro' || xrw === 'xmlhttprequest') return true;
+  const origin = String(req.headers.origin || '').trim();
+  const referer = String(req.headers.referer || '').trim();
+  const reqHost = String(req.headers.host || '').trim();
+  if (!origin && !referer) return true;
+  if (origin && isTrustedOrigin(origin, reqHost)) return true;
+  if (referer && isTrustedOrigin(referer, reqHost)) return true;
+  return false;
 }
 
 // Login sliding-window rate limiter (high enough so per-account lockout triggers cleanly at >5 failures)
@@ -1278,6 +1424,17 @@ async function saveBackupSnapshotToFirestore(snapshotId: string, payload: any): 
       };
       const ok1 = await firestoreSet('backups', snapshotId, manifestDoc);
       const ok2 = await firestoreSet('backups', 'latest', manifestDoc);
+      await firestoreSet('system_backup', snapshotId, {
+        id: snapshotId,
+        type: snapshotId.startsWith('daily-') ? 'daily' : 'manual',
+        createdAt,
+        thaiDate: payload.thaiDate || getThaiDateTime().dateStr,
+        projectId,
+        databaseId,
+        totalBytes,
+        chunkCount: 0,
+        counts: manifestDoc.counts,
+      });
       if (!ok1 || !ok2 || isFirestoreQuotaActive()) {
         return { stored: false, chunkCount: 0 };
       }
@@ -1285,7 +1442,7 @@ async function saveBackupSnapshotToFirestore(snapshotId: string, payload: any): 
       const totalChunks = Math.ceil(jsonString.length / CHUNK_SIZE);
       chunkCount = totalChunks;
       for (let i = 0; i < totalChunks; i++) {
-        if (isFirestoreQuotaActive()) return { stored: false, chunkCount: 0 };
+        if (isFirestoreQuotaActive() || serverFirestoreStats.permissionDenied) return { stored: false, chunkCount: 0 };
         const chunkData = jsonString.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
         await setDoc(doc(firestoreDb, 'backups', snapshotId, 'chunks', `chunk_${i}`), {
           index: i,
@@ -1293,6 +1450,7 @@ async function saveBackupSnapshotToFirestore(snapshotId: string, payload: any): 
           data: chunkData,
           createdAt,
         });
+        serverFirestoreStats.writes += 1;
       }
       const manifestDoc = {
         id: snapshotId,
@@ -1311,6 +1469,17 @@ async function saveBackupSnapshotToFirestore(snapshotId: string, payload: any): 
       };
       const ok1 = await firestoreSet('backups', snapshotId, manifestDoc);
       const ok2 = await firestoreSet('backups', 'latest', manifestDoc);
+      await firestoreSet('system_backup', snapshotId, {
+        id: snapshotId,
+        type: snapshotId.startsWith('daily-') ? 'daily' : 'manual',
+        createdAt,
+        thaiDate: payload.thaiDate || getThaiDateTime().dateStr,
+        projectId,
+        databaseId,
+        totalBytes,
+        chunkCount,
+        counts: manifestDoc.counts,
+      });
       if (!ok1 || !ok2 || isFirestoreQuotaActive()) {
         return { stored: false, chunkCount: 0 };
       }
@@ -1319,8 +1488,12 @@ async function saveBackupSnapshotToFirestore(snapshotId: string, payload: any): 
     console.log(`☁️ Stored JSON backup snapshot "${snapshotId}" (${(totalBytes / 1024).toFixed(1)} KB, chunks: ${chunkCount}) to Cloud Firestore [${projectId}]`);
     return { stored: true, chunkCount };
   } catch (err) {
+    serverFirestoreStats.errors += 1;
     if (isFirestoreQuotaError(err)) {
       noteFirestoreQuotaHit('backup snapshot', err);
+    } else if (isFirestorePermissionError(err)) {
+      serverFirestoreStats.permissionDenied = true;
+      serverFirestoreStats.lastError = 'permission-denied (backup snapshot)';
     } else {
       console.warn('Firestore backup snapshot storage warning:', err);
     }
@@ -1329,9 +1502,12 @@ async function saveBackupSnapshotToFirestore(snapshotId: string, payload: any): 
 }
 
 async function loadFromFirestore(): Promise<Partial<DatabaseData> | null> {
-  if (!firestoreDb || isFirestoreQuotaActive()) return null;
+  if (!firestoreDb || isFirestoreQuotaActive() || serverFirestoreStats.permissionDenied) return null;
   try {
-    const usersSnap = await getDocs(collection(firestoreDb, 'users'));
+    const usersSnap = await getDocs(
+      query(collection(firestoreDb, 'users'), where('status', 'in', ['active', 'inactive']), limit(500))
+    );
+    serverFirestoreStats.reads += Math.max(1, usersSnap.size);
     if (usersSnap.empty) {
       return null;
     }
@@ -1339,19 +1515,29 @@ async function loadFromFirestore(): Promise<Partial<DatabaseData> | null> {
     const users: User[] = [];
     usersSnap.forEach((d) => users.push(d.data() as User));
 
-    const deptsSnap = await getDocs(collection(firestoreDb, 'departments'));
+    const deptsSnap = await getDocs(
+      query(collection(firestoreDb, 'departments'), where('id', '!=', ''), limit(100))
+    );
+    serverFirestoreStats.reads += Math.max(1, deptsSnap.size);
     const departments: Department[] = [];
     deptsSnap.forEach((d) => departments.push(d.data() as Department));
 
-    const locsSnap = await getDocs(collection(firestoreDb, 'locations'));
+    const locsSnap = await getDocs(
+      query(collection(firestoreDb, 'locations'), where('id', '!=', ''), limit(200))
+    );
+    serverFirestoreStats.reads += Math.max(1, locsSnap.size);
     const locations: WorkLocation[] = [];
     locsSnap.forEach((d) => locations.push(d.data() as WorkLocation));
 
-    const attSnap = await getDocs(collection(firestoreDb, 'attendance'));
+    const attSnap = await getDocs(
+      query(collection(firestoreDb, 'attendance'), where('date', '!=', ''), limit(500))
+    );
+    serverFirestoreStats.reads += Math.max(1, attSnap.size);
     const attendance: AttendanceRecord[] = [];
     attSnap.forEach((d) => attendance.push(d.data() as AttendanceRecord));
 
     const settingsDoc = await getDoc(doc(firestoreDb, 'settings', 'global'));
+    serverFirestoreStats.reads += 1;
     const settings = settingsDoc.exists() ? (settingsDoc.data() as SystemSettings) : undefined;
 
     return {
@@ -1362,8 +1548,12 @@ async function loadFromFirestore(): Promise<Partial<DatabaseData> | null> {
       settings,
     };
   } catch (err) {
+    serverFirestoreStats.errors += 1;
     if (isFirestoreQuotaError(err)) {
       noteFirestoreQuotaHit('initial/collection load', err);
+    } else if (isFirestorePermissionError(err)) {
+      serverFirestoreStats.permissionDenied = true;
+      serverFirestoreStats.lastError = 'permission-denied (initial load)';
     } else {
       console.warn('Firestore load notice (using local database):', (err as any)?.message || err);
     }
@@ -1733,6 +1923,30 @@ function loadDatabase(): DatabaseData {
       passwordMigrated = true;
     }
 
+    // Guarantee primary Super Admin and core Admin accounts are active and never permanently deadlocked
+    for (const u of loadedUsers) {
+      const normalizedU = normalizeRole(u.role, u.position);
+      if (u.id === 'usr_admin' || normalizedU === 'ROLE_SUPER_ADMIN') {
+        if (u.account_locked || u.is_active === false || u.status === 'inactive' || u.passwordDisabled) {
+          u.account_locked = false;
+          u.login_attempt = 0;
+          u.is_active = true;
+          u.status = 'active';
+          u.passwordDisabled = false;
+          passwordMigrated = true;
+        }
+      } else if (u.id === 'usr_001_sataporn' || u.id === 'usr_003_aleena') {
+        if (u.is_active === false || u.status === 'inactive' || u.passwordDisabled || u.account_locked) {
+          u.account_locked = false;
+          u.login_attempt = 0;
+          u.is_active = true;
+          u.status = 'active';
+          u.passwordDisabled = false;
+          passwordMigrated = true;
+        }
+      }
+    }
+
     // Filter out ONLY exact demo dummy records (never real employees named สมชาย)
     const rawAttendance = loadedData.attendance || [];
     const loadedAttendance: AttendanceRecord[] = rawAttendance
@@ -2080,7 +2294,15 @@ async function startServer() {
 
   // Universal CORS, Security Headers & HTTPS Enforcement Middleware
   app.use((req: Request, res: Response, next: NextFunction) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const reqHost = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+    if (reqOrigin && isTrustedOrigin(reqOrigin, reqHost)) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Vary', 'Origin');
+    } else {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
@@ -2172,7 +2394,7 @@ async function startServer() {
         res.status(403).json({ error: 'บัญชีผู้ใช้นี้ถูกระงับการใช้งาน กรุณาติดต่อผู้ดูแลระบบ', code: 'ACCOUNT_DISABLED' });
         return;
       }
-      if (user.account_locked) {
+      if (user.account_locked && !isSuperAdminRole(user.role)) {
         res.status(403).json({
           error: 'บัญชีถูกล็อกชั่วคราวเนื่องจากกรอกรหัสผ่านผิดเกิน 5 ครั้ง กรุณาติดต่อผู้ดูแลระบบ',
           code: 'ACCOUNT_LOCKED',
@@ -2236,6 +2458,34 @@ async function startServer() {
     });
   });
 
+  // Public non-PII active admin account directory (username + display role only, zero secrets/PII)
+  app.get('/api/auth/admin-accounts', (req: Request, res: Response) => {
+    const admins = db.users
+      .filter((u) => {
+        const role = normalizeRole(u.role, u.position);
+        return (
+          (role === 'ROLE_SUPER_ADMIN' || role === 'ROLE_ADMIN') &&
+          u.is_active !== false &&
+          u.status !== 'inactive' &&
+          !u.passwordDisabled
+        );
+      })
+      .sort((a, b) => {
+        const rankA = normalizeRole(a.role, a.position) === 'ROLE_SUPER_ADMIN' ? 0 : 1;
+        const rankB = normalizeRole(b.role, b.position) === 'ROLE_SUPER_ADMIN' ? 0 : 1;
+        return rankA - rankB || a.fullName.localeCompare(b.fullName, 'th');
+      })
+      .map((u) => ({
+        id: u.id,
+        username: u.username,
+        fullName: u.fullName,
+        role: normalizeRole(u.role, u.position),
+        position: u.position || getRoleLabelThai(normalizeRole(u.role, u.position)),
+        employeeCode: u.employeeCode || '',
+      }));
+    res.json(admins);
+  });
+
   // 1.0 Real-Time Instant Sync-Check (triggers throttled non-blocking cloud meta check without gRPC Listen streams)
   app.get('/api/sync-check', requireAuth, (req: Request, res: Response) => {
     syncFromFirestoreIfNewer().catch(() => {});
@@ -2273,17 +2523,28 @@ async function startServer() {
   app.get('/api/firebase-status', requireAuth, (req: Request, res: Response) => {
     const quotaLimited = isFirestoreQuotaActive();
     res.json({
-      connected: !!firestoreDb && !quotaLimited,
+      connected: !!firestoreDb && !quotaLimited && !serverFirestoreStats.permissionDenied,
       quotaLimited,
       projectId: firestoreConfig?.projectId || 'smart-time-ca6f9',
       databaseId: firestoreConfig?.firestoreDatabaseId || 'default',
-      status: !firestoreDb ? 'offline' : quotaLimited ? 'quota_limited' : 'connected',
+      status: !firestoreDb
+        ? 'offline'
+        : quotaLimited
+        ? 'quota_limited'
+        : serverFirestoreStats.permissionDenied
+        ? 'rules_protected'
+        : 'connected',
       cloudProtected: true,
       counts: {
         users: db.users.length,
         locations: db.locations.length,
         departments: db.departments.length,
         attendance: db.attendance.length,
+      },
+      firestoreTelemetry: {
+        ...serverFirestoreStats,
+        quotaLimited,
+        cooldownUntil: quotaLimited ? new Date(firestoreQuotaExhaustedUntil).toISOString() : null,
       },
       lastSynced: lastBackupTimestamp,
       timestamp: new Date().toISOString(),
@@ -2467,15 +2728,31 @@ async function startServer() {
             }
           }
 
-          if (!cloudMatch) {
-            const cloudSnap = await Promise.race([
-              getDocs(collection(firestoreDb, 'users')),
-              new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
+          if (!cloudMatch && !serverFirestoreStats.permissionDenied) {
+            const byUsernameSnap = await Promise.race([
+              getDocs(query(collection(firestoreDb, 'users'), where('username', '==', lowerIdentifier), limit(2))),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
             ]);
-            if (cloudSnap && !cloudSnap.empty) {
-              const cloudUsers: User[] = [];
-              cloudSnap.forEach((d) => cloudUsers.push(d.data() as User));
-              cloudMatch = findMatchingUser(cloudUsers);
+            if (byUsernameSnap) {
+              serverFirestoreStats.reads += Math.max(1, byUsernameSnap.size);
+              if (!byUsernameSnap.empty) {
+                const candidate = byUsernameSnap.docs[0].data() as User;
+                if (findMatchingUser([candidate])) cloudMatch = candidate;
+              }
+            }
+          }
+
+          if (!cloudMatch && !serverFirestoreStats.permissionDenied && rawIdentifier) {
+            const byEmpCodeSnap = await Promise.race([
+              getDocs(query(collection(firestoreDb, 'users'), where('employeeCode', '==', rawIdentifier), limit(2))),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
+            ]);
+            if (byEmpCodeSnap) {
+              serverFirestoreStats.reads += Math.max(1, byEmpCodeSnap.size);
+              if (!byEmpCodeSnap.empty) {
+                const candidate = byEmpCodeSnap.docs[0].data() as User;
+                if (findMatchingUser([candidate])) cloudMatch = candidate;
+              }
             }
           }
 
@@ -2501,8 +2778,11 @@ async function startServer() {
             user = normalizedCloud;
           }
         } catch (cloudLookupErr) {
+          serverFirestoreStats.errors += 1;
           if (isFirestoreQuotaError(cloudLookupErr)) {
             noteFirestoreQuotaHit('login lookup', cloudLookupErr);
+          } else if (isFirestorePermissionError(cloudLookupErr)) {
+            serverFirestoreStats.permissionDenied = true;
           } else {
             console.warn('On-demand Firestore login lookup notice:', cloudLookupErr);
           }
@@ -2526,7 +2806,7 @@ async function startServer() {
         return;
       }
 
-      if (user.account_locked) {
+      if (user.account_locked && !isSuperAdminRole(user.role)) {
         appendAuditLog({
           action: 'LOGIN_FAILED',
           userId: user.id,
@@ -2572,7 +2852,7 @@ async function startServer() {
         user.updatedAt = nowFailIso;
         user.updated_at = nowFailIso;
 
-        if (nextAttempts > MAX_LOGIN_ATTEMPTS) {
+        if (nextAttempts > MAX_LOGIN_ATTEMPTS && !isSuperAdminRole(user.role)) {
           user.account_locked = true;
           saveDatabase(db);
           void firestoreSet('users', user.id, user);
@@ -2593,6 +2873,11 @@ async function startServer() {
             code: 'ACCOUNT_LOCKED',
           });
           return;
+        }
+
+        if (isSuperAdminRole(user.role) && nextAttempts > MAX_LOGIN_ATTEMPTS) {
+          user.account_locked = false;
+          user.login_attempt = MAX_LOGIN_ATTEMPTS;
         }
 
         saveDatabase(db);
@@ -2676,10 +2961,12 @@ async function startServer() {
         details: `เข้าสู่ระบบสำเร็จ (${getRoleLabelThai(user.role)}) จาก ${user.lastLoginDevice}`,
       });
 
+      const rememberMe = rawBody.rememberMe !== false;
+      setRefreshCookie(req, res, refreshToken, rememberMe);
+
       res.json({
         user: stripSensitiveUser(user),
         token,
-        refreshToken,
         expiresIn: ACCESS_TOKEN_SECONDS,
         sessionTimeoutMs: SESSION_TIMEOUT_MS,
         requirePasswordChange: user.password_changed === false,
@@ -2700,8 +2987,19 @@ async function startServer() {
   const handleRefreshRequest = async (req: Request, res: Response) => {
     const clientIp = getClientIp(req);
     const userAgent = String(req.headers['user-agent'] || '');
-    const refreshToken =
-      String(req.body?.refreshToken || '').trim() || extractBearerToken(req) || '';
+    const cookies = parseCookies(req);
+    const cookieToken = cookies[REFRESH_COOKIE_NAME] || '';
+    const bodyToken = String(req.body?.refreshToken || '').trim();
+    const bearerToken = extractBearerToken(req) || '';
+    const refreshToken = cookieToken || bodyToken || bearerToken;
+
+    if (cookieToken && !bodyToken && !verifyCookieCsrf(req)) {
+      res.status(403).json({
+        error: 'คำขอไม่ผ่านการตรวจสอบความปลอดภัย',
+        code: 'CSRF_REJECTED',
+      });
+      return;
+    }
 
     if (!refreshToken) {
       res.status(401).json({
@@ -2714,22 +3012,26 @@ async function startServer() {
     try {
       const decoded = jwt.verify(refreshToken, JWT_REFRESH_SECRET) as JwtPayloadClaims;
       if (!decoded || decoded.type !== 'refresh' || !decoded.sub) {
+        clearRefreshCookie(req, res);
         res.status(401).json({ error: 'เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่', code: 'TOKEN_EXPIRED' });
         return;
       }
       if (decoded.jti && revokedRefreshJtis.has(decoded.jti)) {
+        clearRefreshCookie(req, res);
         res.status(401).json({ error: 'เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่', code: 'TOKEN_EXPIRED' });
         return;
       }
 
       const user = db.users.find((u) => u.id === decoded.sub);
-      if (!user || user.is_active === false || user.status === 'inactive' || user.account_locked) {
+      if (!user || user.is_active === false || user.status === 'inactive' || (user.account_locked && !isSuperAdminRole(user.role))) {
+        clearRefreshCookie(req, res);
         res.status(401).json({ error: 'เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่', code: 'TOKEN_EXPIRED' });
         return;
       }
 
       // If a stored refresh_token hash exists, verify it matches before rotating
       if (user.refresh_token && user.refresh_token !== hashTokenSha256(refreshToken)) {
+        clearRefreshCookie(req, res);
         res.status(401).json({ error: 'เซสชั่นหมดอายุ กรุณาเข้าสู่ระบบใหม่', code: 'TOKEN_EXPIRED' });
         return;
       }
@@ -2750,6 +3052,9 @@ async function startServer() {
       user.updated_at = nowIso;
       saveDatabase(db);
 
+      const rememberMe = req.body?.rememberMe !== false;
+      setRefreshCookie(req, res, nextRefreshToken, rememberMe);
+
       appendAuditLog({
         action: 'TOKEN_REFRESH',
         userId: user.id,
@@ -2763,12 +3068,12 @@ async function startServer() {
       res.json({
         user: stripSensitiveUser(user),
         token: nextToken,
-        refreshToken: nextRefreshToken,
         expiresIn: ACCESS_TOKEN_SECONDS,
         sessionTimeoutMs: SESSION_TIMEOUT_MS,
         requirePasswordChange: user.password_changed === false,
       });
     } catch {
+      clearRefreshCookie(req, res);
       appendAuditLog({
         action: 'TOKEN_REFRESH',
         ipAddress: clientIp,
@@ -2790,8 +3095,20 @@ async function startServer() {
   const handleLogoutRequest = (req: Request, res: Response) => {
     const clientIp = getClientIp(req);
     const userAgent = String(req.headers['user-agent'] || '');
-    const refreshToken = String(req.body?.refreshToken || '').trim();
+    const cookies = parseCookies(req);
+    const cookieToken = cookies[REFRESH_COOKIE_NAME] || '';
+    const refreshToken = cookieToken || String(req.body?.refreshToken || '').trim();
     const accessToken = extractBearerToken(req);
+
+    if (cookieToken && !accessToken && !verifyCookieCsrf(req)) {
+      res.status(403).json({
+        error: 'คำขอไม่ผ่านการตรวจสอบความปลอดภัย',
+        code: 'CSRF_REJECTED',
+      });
+      return;
+    }
+
+    clearRefreshCookie(req, res);
 
     let userId: string | undefined;
     let username: string | undefined;
@@ -2858,6 +3175,7 @@ async function startServer() {
     delete target.password;
     target.passwordDisabled = false;
     target.password_changed = true;
+    target.passwordUpdatedAt = nowIso;
     target.updatedAt = nowIso;
     target.updated_at = nowIso;
 
@@ -3309,13 +3627,20 @@ async function startServer() {
 
   // 4. Users Management: List, Create, Update, Delete, Remove Password, Self Profile & Docs
   app.get('/api/users', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    // Enforce strict Role Permission isolation: only Admin / Super Admin views all users
-    if (!isAdminRole(req.authUser?.role)) {
-      res.json([stripSensitiveUser(req.authUser!)]);
+    // Enforce strict Role Permission isolation:
+    // Admin/Super Admin sees all users; Manager sees own department; Employee/Volunteer sees self only
+    if (isAdminRole(req.authUser?.role)) {
+      res.json(db.users.map(stripSensitiveUser));
       return;
     }
-    const safeUsers = db.users.map(stripSensitiveUser);
-    res.json(safeUsers);
+    if (isManagerRole(req.authUser?.role)) {
+      const deptUsers = db.users
+        .filter((u) => u.departmentId === req.authUser?.departmentId)
+        .map(stripSensitiveUser);
+      res.json(deptUsers);
+      return;
+    }
+    res.json([stripSensitiveUser(req.authUser!)]);
   });
 
   // Admin safe user list (never exposes plaintext passwords or hashes)
@@ -3350,6 +3675,7 @@ async function startServer() {
       target.passwordHash = await hashPassword(cleanNew);
       target.passwordDisabled = false;
       target.password_changed = true;
+      target.passwordUpdatedAt = nowIso;
       delete target.password;
     }
 
@@ -3580,10 +3906,10 @@ async function startServer() {
   // Reset password endpoint (bcrypt 12 rounds, RBAC scoped)
   app.post('/api/users/:id/reset-password', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const { id } = req.params;
-    const { newPassword } = req.body || {};
+    const { newPassword, requirePasswordChange } = req.body || {};
     const cleanNewPw = normalizePasswordText(newPassword);
-    if (!cleanNewPw) {
-      res.status(400).json({ error: 'กรุณากรอกรหัสผ่านใหม่' });
+    if (!cleanNewPw || cleanNewPw.length < 4) {
+      res.status(400).json({ error: 'กรุณากรอกรหัสผ่านใหม่อย่างน้อย 4 ตัวอักษร' });
       return;
     }
     const userIndex = db.users.findIndex((u) => u.id === id);
@@ -3598,9 +3924,11 @@ async function startServer() {
     }
 
     const nowIso = new Date().toISOString();
+    const forceFirstChange = Boolean(requirePasswordChange);
     target.passwordHash = await hashPassword(cleanNewPw);
     target.passwordDisabled = false;
-    target.password_changed = true;
+    target.password_changed = !forceFirstChange;
+    target.passwordUpdatedAt = nowIso;
     target.account_locked = false;
     target.login_attempt = 0;
     delete target.password;
@@ -3608,6 +3936,7 @@ async function startServer() {
     target.updated_at = nowIso;
 
     saveDatabase(db);
+    clearLoginRateLimit(getClientIp(req), target.username);
     await appendToAdminJournal({
       entity: 'user',
       op: 'update',
@@ -3626,12 +3955,126 @@ async function startServer() {
       ipAddress: getClientIp(req),
       userAgent: String(req.headers['user-agent'] || ''),
       status: 'success',
-      details: `ตั้งรหัสผ่านใหม่โดย ${req.authUser?.fullName || req.authUser?.username}`,
+      details: `ตั้งรหัสผ่านใหม่โดย ${req.authUser?.fullName || req.authUser?.username}${forceFirstChange ? ' (บังคับเปลี่ยนครั้งแรก)' : ''}`,
     });
     res.json({
       message: 'เปลี่ยนรหัสผ่านสำเร็จ',
       username: target.username,
       user: stripSensitiveUser(target),
+    });
+  });
+
+  // Bulk temporary password issuance endpoint (bcrypt 12 rounds, RBAC scoped, one-time response only)
+  app.post('/api/admin/users/bulk-reset-password', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const { userIds, mode, customPassword, requirePasswordChange } = req.body || {};
+    if (!Array.isArray(userIds) || userIds.length === 0) {
+      res.status(400).json({ error: 'กรุณาเลือกผู้ใช้งานอย่างน้อย 1 รายการ' });
+      return;
+    }
+
+    const uniqueIds = Array.from(new Set(userIds.map((id) => String(id || '').trim()).filter(Boolean))).slice(0, 200);
+    if (uniqueIds.length === 0) {
+      res.status(400).json({ error: 'ไม่พบรหัสผู้ใช้งานที่ถูกต้อง' });
+      return;
+    }
+
+    const resetMode: 'random' | 'custom' = mode === 'custom' ? 'custom' : 'random';
+    const cleanCustomPw = resetMode === 'custom' ? normalizePasswordText(customPassword) : '';
+    if (resetMode === 'custom' && (!cleanCustomPw || cleanCustomPw.length < 4)) {
+      res.status(400).json({ error: 'กรุณากำหนดรหัสผ่านชั่วคราวอย่างน้อย 4 ตัวอักษร' });
+      return;
+    }
+
+    const forceFirstChange = requirePasswordChange !== undefined ? Boolean(requirePasswordChange) : true;
+    const nowIso = new Date().toISOString();
+    const journalEntries: AdminJournalEntry[] = [];
+    const credentials: Array<{
+      id: string;
+      username: string;
+      fullName: string;
+      role: Role;
+      departmentName: string;
+      temporaryPassword: string;
+      requirePasswordChange: boolean;
+    }> = [];
+    const skipped: Array<{ id: string; reason: string }> = [];
+
+    let customSharedHash = '';
+    if (resetMode === 'custom') {
+      customSharedHash = await hashPassword(cleanCustomPw);
+    }
+
+    for (const targetId of uniqueIds) {
+      const target = db.users.find((u) => u.id === targetId);
+      if (!target) {
+        skipped.push({ id: targetId, reason: 'not_found' });
+        continue;
+      }
+      if (!canManageTargetRole(req.authUser?.role, target.role)) {
+        skipped.push({ id: targetId, reason: 'forbidden' });
+        continue;
+      }
+
+      const plainTempPw = resetMode === 'custom' ? cleanCustomPw : generateSecureTempPassword(8);
+      target.passwordHash = resetMode === 'custom' ? customSharedHash : await hashPassword(plainTempPw);
+      target.passwordDisabled = false;
+      target.password_changed = !forceFirstChange;
+      target.passwordUpdatedAt = nowIso;
+      target.account_locked = false;
+      target.login_attempt = 0;
+      delete target.password;
+      target.updatedAt = nowIso;
+      target.updated_at = nowIso;
+
+      clearLoginRateLimit(getClientIp(req), target.username);
+      journalEntries.push({
+        entity: 'user',
+        op: 'update',
+        id: target.id,
+        data: target,
+        timestamp: nowIso,
+      });
+      credentials.push({
+        id: target.id,
+        username: target.username,
+        fullName: target.fullName,
+        role: normalizeRole(target.role, target.position),
+        departmentName: target.departmentName || '-',
+        temporaryPassword: plainTempPw,
+        requirePasswordChange: forceFirstChange,
+      });
+    }
+
+    if (credentials.length === 0) {
+      const allForbidden = skipped.length > 0 && skipped.every((s) => s.reason === 'forbidden');
+      res.status(allForbidden ? 403 : 400).json({
+        error: allForbidden
+          ? 'ท่านไม่มีสิทธิ์รีเซ็ตรหัสผ่านของบัญชีระดับนี้'
+          : 'ไม่พบผู้ใช้งานที่สามารถออกรหัสผ่านชั่วคราวได้',
+      });
+      return;
+    }
+
+    saveDatabase(db);
+    await appendManyToAdminJournal(journalEntries);
+    appendAuditLog({
+      action: 'PASSWORD_RESET',
+      userId: req.authUser?.id,
+      username: req.authUser?.username,
+      actorName: req.authUser?.fullName,
+      role: req.authUser?.role,
+      ipAddress: getClientIp(req),
+      userAgent: String(req.headers['user-agent'] || ''),
+      status: 'success',
+      details: `ออกรหัสผ่านชั่วคราวแบบกลุ่ม ${credentials.length} บัญชี (${resetMode === 'random' ? 'สุ่มเฉพาะบุคคล' : 'กำหนดรหัสเดียวกัน'}) โดย ${req.authUser?.fullName || req.authUser?.username}`,
+    });
+
+    res.json({
+      message: `ออกรหัสผ่านชั่วคราวเรียบร้อย ${credentials.length} บัญชี`,
+      updatedCount: credentials.length,
+      skippedCount: skipped.length,
+      credentials,
+      users: db.users.map(stripSensitiveUser),
     });
   });
 
@@ -3804,6 +4247,7 @@ async function startServer() {
       account_locked: false,
       login_attempt: 0,
       password_changed: true,
+      passwordUpdatedAt: nowIso,
       refresh_token: null,
       last_login: '',
       last_logout: '',
@@ -4174,6 +4618,7 @@ async function startServer() {
       passwordHash: nextPasswordHash,
       passwordDisabled: cleanedPasswordUpdate !== '' ? false : target.passwordDisabled,
       password_changed: cleanedPasswordUpdate !== '' ? true : target.password_changed,
+      passwordUpdatedAt: cleanedPasswordUpdate !== '' ? nowIso : target.passwordUpdatedAt,
       role: resolvedNextRole,
       departmentId: deptId,
       departmentName: deptName,
@@ -4304,14 +4749,24 @@ async function startServer() {
 
     let results = [...db.attendance];
 
-    // Enforce strict data isolation: non-admin users only read their own attendance records
-    if (!isAdminRole(req.authUser?.role)) {
+    // Enforce strict data isolation:
+    // - Admin / Super Admin: full visibility (optional filters)
+    // - Manager: strictly scoped to own department
+    // - Employee / Volunteer: strictly self-only
+    if (isAdminRole(req.authUser?.role)) {
+      if (userId) {
+        results = results.filter((r) => r.userId === String(userId));
+      }
+      if (departmentId) {
+        results = results.filter((r) => r.departmentId === String(departmentId));
+      }
+    } else if (isManagerRole(req.authUser?.role)) {
+      results = results.filter((r) => r.departmentId === req.authUser?.departmentId);
+      if (userId) {
+        results = results.filter((r) => r.userId === String(userId));
+      }
+    } else {
       results = results.filter((r) => r.userId === req.authUser?.id);
-    } else if (userId) {
-      results = results.filter((r) => r.userId === String(userId));
-    }
-    if (departmentId) {
-      results = results.filter((r) => r.departmentId === String(departmentId));
     }
     if (role) {
       const targetRole = normalizeRole(String(role));
@@ -5250,6 +5705,11 @@ ${newRecord.note ? `📝 หมายเหตุ/ภารกิจ: ${newRecor
         locations: db.locations.length,
         attendance: db.attendance.length,
         lineLogs: db.lineLogs.length,
+      },
+      firestoreTelemetry: {
+        ...serverFirestoreStats,
+        quotaLimited: isFirestoreQuotaActive(),
+        connected: !!firestoreDb && !isFirestoreQuotaActive() && !serverFirestoreStats.permissionDenied,
       },
       protectionFeatures: [
         'Automated Daily 00:00 Backup (เก็บย้อนหลังอัตโนมัติ >= 365 วัน)',
